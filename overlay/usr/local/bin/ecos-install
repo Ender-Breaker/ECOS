@@ -1,0 +1,72 @@
+#!/bin/sh
+# ecos-install : installe ECOS sur disque (mode "sys" d'Alpine), puis copie
+# l'identité ECOS (bannière, ecos-setup) sur le système installé.
+# Usage : ecos-install [/dev/disque]     (défaut : premier disque détecté)
+# ATTENTION : le disque cible est ENTIÈREMENT EFFACÉ.
+set -eu
+
+[ "$(id -u)" -eq 0 ] || { echo "Lancer en root."; exit 1; }
+
+DISK="${1:-}"
+if [ -z "$DISK" ]; then
+  for d in /dev/vda /dev/sda /dev/nvme0n1; do
+    [ -b "$d" ] && { DISK="$d"; break; }
+  done
+fi
+[ -n "$DISK" ] && [ -b "$DISK" ] || { echo "Aucun disque trouvé. Usage : ecos-install /dev/xxx"; exit 1; }
+
+echo "Disque cible : $DISK"
+fdisk -l "$DISK" 2>/dev/null | head -n 3 || true
+echo
+echo "TOUT le contenu de $DISK sera effacé."
+printf "Tape OUI pour continuer : "
+read -r ans
+[ "$ans" = "OUI" ] || { echo "Annulé."; exit 1; }
+
+cat > /tmp/ecos-answers <<EOF
+KEYMAPOPTS="fr fr"
+HOSTNAMEOPTS="-n ecos"
+INTERFACESOPTS="auto lo
+iface lo inet loopback
+
+auto eth0
+iface eth0 inet dhcp
+"
+DNSOPTS="-n 1.1.1.1"
+TIMEZONEOPTS="-z Europe/Paris"
+PROXYOPTS="none"
+APKREPOSOPTS="-c -1"
+SSHDOPTS="-c openssh"
+NTPOPTS="-c busybox"
+USEROPTS="none"
+DISKOPTS="-m sys $DISK"
+EOF
+
+# Le mot de passe root sera demandé par setup-alpine.
+export ERASE_DISKS="$DISK"
+setup-alpine -f /tmp/ecos-answers
+
+# Copie de l'identité ECOS sur le système installé.
+echo "Copie de l'identité ECOS..."
+mkdir -p /mnt
+found=""
+for part in "$DISK"[0-9]* "$DISK"p[0-9]*; do
+  [ -b "$part" ] || continue
+  mount "$part" /mnt 2>/dev/null || continue
+  if [ -f /mnt/etc/alpine-release ]; then found="$part"; break; fi
+  umount /mnt
+done
+
+if [ -n "$found" ]; then
+  mkdir -p /mnt/usr/local/bin
+  cp /etc/motd /mnt/etc/motd
+  cp /usr/local/bin/ecos-setup /mnt/usr/local/bin/ecos-setup
+  chmod 755 /mnt/usr/local/bin/ecos-setup
+  umount /mnt
+  echo "Identité ECOS copiée sur $found."
+else
+  echo "Système installé introuvable sur $DISK : copie ignorée (lancer ecos-setup manuellement)."
+fi
+
+echo
+echo "Installation terminée. Retire l'ISO, redémarre, puis lance : ecos-setup"

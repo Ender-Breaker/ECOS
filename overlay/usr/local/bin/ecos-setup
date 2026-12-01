@@ -1,0 +1,37 @@
+#!/bin/sh
+# ecos-setup : installe la pile conteneurs d'ECOS (Podman + crun) sur Alpine.
+# Nécessite un accès réseau. À lancer en root.
+set -eu
+
+[ "$(id -u)" -eq 0 ] || { echo "Lancer en root."; exit 1; }
+
+echo "[1/4] Réseau"
+if ! ip route | grep -q '^default'; then
+  printf 'auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet dhcp\n' > /etc/network/interfaces
+  rc-service networking restart >/dev/null 2>&1 || rc-service networking start || true
+  sleep 3
+fi
+ip route | grep -q '^default' || { echo "Pas de réseau (route par défaut absente)."; exit 1; }
+
+echo "[2/4] Dépôts apk"
+V="$(cut -d. -f1,2 /etc/alpine-release)"
+cat > /etc/apk/repositories <<EOF
+https://dl-cdn.alpinelinux.org/alpine/v$V/main
+https://dl-cdn.alpinelinux.org/alpine/v$V/community
+EOF
+apk update
+
+echo "[3/4] Installation de Podman (+ iptables pour le réseau des conteneurs)"
+apk add podman iptables
+
+echo "[4/4] cgroups v2 et services"
+rc-update add cgroups default >/dev/null
+rc-service cgroups start || true
+modprobe overlay 2>/dev/null || true
+mount --make-rshared / 2>/dev/null || true
+rc-update add podman default >/dev/null
+rc-service podman start || true
+
+echo
+echo "ECOS : pile conteneurs prête ($(podman --version))."
+echo "Test : podman run --rm docker.io/library/alpine echo ECOS-OK"
