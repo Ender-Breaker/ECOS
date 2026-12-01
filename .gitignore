@@ -1,0 +1,13 @@
+# ISO et fichiers lourds
+base/
+*.iso
+*.sha256
+
+# Contenu extrait des ISO
+iso-src/
+
+# Fichiers de build / temporaires
+build/
+out/
+*.tmp
+*.log
