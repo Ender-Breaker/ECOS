@@ -26,6 +26,8 @@ ECOS/
 ├── iso-src/    # Contenu extrait des ISO, à modifier (non versionné)
 │   ├── standard/   # base pour l'installation réelle
 │   └── virt/       # base pour les tests en machine virtuelle
+├── scripts/    # build-iso.sh, build.ps1, test-vm.ps1
+├── out/        # ISO ECOS générées (non versionné)
 └── README.md
 ```
 
@@ -36,6 +38,18 @@ ECOS/
 
 Les ISO ne sont pas dans Git (trop lourdes). Pour les récupérer :
 <https://dl-cdn.alpinelinux.org/latest-stable/releases/x86_64/> puis vérifier avec le fichier `.sha256`.
+
+## Développer
+
+**Prérequis (Windows) :** WSL avec une distribution Linux + `xorriso` (reconstruction de l'ISO), et QEMU (tests).
+
+```powershell
+# 1. Modifier les fichiers dans iso-src\virt (ou standard)
+# 2. Reconstruire l'ISO (via WSL)
+.\scripts\build.ps1 -Variant virt
+# 3. La tester dans QEMU
+.\scripts\test-vm.ps1 -Variant virt
+```
 
 ## Feuille de route
 

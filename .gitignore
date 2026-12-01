@@ -6,8 +6,7 @@ base/
 # Contenu extrait des ISO
 iso-src/
 
-# Fichiers de build / temporaires
-build/
+# Sorties de build / temporaires
 out/
 *.tmp
 *.log
