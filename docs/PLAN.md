@@ -120,5 +120,6 @@ Ajouts de la version 0.3 :
 7. [x] Sauvegardes chiffrées (restic vers disque externe) : `ecos backup`.
 7b. [x] Mesure de la consommation (direct, durée, historique, coût) : `ecos power`.
 8. [ ] Podman rootless pour les serveurs de jeux/bots.
-9. [ ] GitHub Actions (build + tests en VM), licence.
+9. [x] Licence (MIT).
+9b. [ ] GitHub Actions (build + tests en VM).
 10. [ ] Noyau sur mesure si les mesures le justifient.

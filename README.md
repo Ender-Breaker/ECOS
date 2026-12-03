@@ -140,7 +140,7 @@ L'ISO est l'ISO Alpine d'origine plus le dossier `overlay/`, empaqueté en `ecos
 
 ## Licence
 
-À définir (MIT ou GPLv3). Alpine Linux et les logiciels inclus restent soumis à leurs licences.
+[MIT](LICENSE) : libre d'utilisation, de modification et de redistribution, à condition de conserver la mention de l'auteur. Alpine Linux et les logiciels inclus (Seafile, Vaultwarden, Caddy, Podman...) restent soumis à leurs propres licences.
 
 ## Auteur
 
