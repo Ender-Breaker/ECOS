@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+# Historique de consommation électrique d'ECOS (ecos power report).
+# Un relevé par minute en mémoire, une écriture disque par heure.
+
+description="ECOS : relevé de la consommation électrique"
+command=/usr/local/lib/ecos/energy-collector
+command_background=true
+pidfile=/run/ecos-energy.pid
+
+depend() {
+	need localmount
+	after tlp
+}

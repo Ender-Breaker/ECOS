@@ -1,0 +1,245 @@
+#!/bin/sh
+# ecos : commande principale d'ECOS.
+#   - gère les serveurs (conteneurs Podman) : new, list, start, stop, logs, rm
+#   - renvoie vers les modules : ecos data|app|user|vpn|secure|power|setup|install ...
+set -eu
+
+DATA_ROOT=/var/lib/ecos/servers
+MODULES="setup install data app user vpn secure power backup doctor update"
+
+usage() {
+  cat <<'EOF'
+Usage : ecos <commande> [options]
+
+Système
+  status                    état général (services, RAM, consommation...)
+  doctor                    bilan de santé et problèmes à corriger
+  setup                     prépare le système : paquets, sécurité, énergie
+  update [--check]          met à jour le système, le drive et les images
+  upgrade [fichier]         nouvelle version d'ECOS depuis une ISO/clé ECOS
+  data   init|unlock|lock   volume de données chiffré
+  app    install|status|info|ca   drive (Seafile) et mots de passe (Vaultwarden)
+  user   add|rm|list        comptes des personnes
+  vpn    init|add|rm|list   accès à distance (WireGuard)
+  backup init|run|list|restore|auto   sauvegardes chiffrées
+  secure apply|status       sécurité (SSH, pare-feu)
+  power  watch|measure|report|calibrate|profile|status   énergie
+
+Serveurs (conteneurs)
+  new <nom> <image|modèle> [options]   crée et démarre un serveur
+  list                                 liste les serveurs
+  start|stop|restart <nom>             démarre / arrête / redémarre
+  logs <nom>                           journaux
+  rm <nom> [--purge]                   supprime (--purge : efface ses données)
+
+  Modèles :
+    minecraft  port 25565, EULA acceptée, pause automatique sans joueur
+               --type vanilla|paper|fabric|forge|neoforge|quilt  --version 1.20.1  --no-pause
+               Java choisi selon la version (8 < 1.17 <= 17 < 1.20.5 <= 21), ou --java 8|17|21|25
+               mods/plugins : /var/lib/ecos/servers/<nom>/mods (ou plugins), via FileZilla
+    web        nginx, port 80, site dans /var/lib/ecos/servers/<nom>
+  Options : -p <port>|<hôte:conteneur>  --ram 2G  --cpus 1.5  -e VAR=valeur  --data <chemin>
+
+  Exemple : ecos new modpack minecraft --type forge --version 1.20.1 --ram 4G
+
+Aide d'un module : ecos <module> help
+EOF
+}
+
+die() { echo "ecos : $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "à lancer en root (doas ecos ...)."; }
+need_podman() { command -v podman >/dev/null 2>&1 || die "Podman absent : lancer ecos setup."; }
+
+# Ajoute docker.io/ si l'image n'a pas de registre.
+norm_image() {
+  first="${1%%/*}"
+  case "$1" in
+    */*) case "$first" in *.*|*:*|localhost) echo "$1" ;; *) echo "docker.io/$1" ;; esac ;;
+    *)   echo "docker.io/library/$1" ;;
+  esac
+}
+
+# Limite du conteneur = tas Java + marge (minecraft).
+ram_with_margin() {
+  case "$1" in
+    *[Gg]) n="${1%[Gg]}"; echo "$((n + 1))g" ;;
+    *[Mm]) n="${1%[Mm]}"; echo "$((n + 512))m" ;;
+    *)     echo "$1" ;;
+  esac
+}
+
+# Version a >= b ? (1.20.1 >= 1.21.2 -> non)
+ver_ge() { printf '%s\n%s\n' "$2" "$1" | sort -t. -k1,1n -k2,2n -k3,3n -c 2>/dev/null; }
+
+cmd_new() {
+  [ $# -ge 2 ] || { usage; exit 1; }
+  name="$1"; image="$2"; shift 2
+  case "$name" in *[!a-zA-Z0-9_-]*|"") die "nom invalide (lettres, chiffres, - et _)." ;; esac
+  podman container exists "ecos-$name" 2>/dev/null &&
+    die "le serveur '$name' existe déjà (ecos list ; pour le recréer : ecos rm $name, ses données sont gardées)."
+
+  ports=""; envs=""; ram=""; cpus=""; datapath=""; preset=""
+  mc_type=""; mc_version=""; mc_pause=1; mc_java=""
+  case "$image" in
+    minecraft)
+      preset=minecraft; image="docker.io/itzg/minecraft-server"
+      ports="-p 25565:25565"; envs="-e EULA=TRUE"; datapath="/data"; ram="2G" ;;
+    web)
+      preset=web; image="docker.io/library/nginx:alpine"
+      ports="-p 80:80"; datapath="/usr/share/nginx/html" ;;
+    *) image="$(norm_image "$image")" ;;
+  esac
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -p)     [ $# -ge 2 ] || die "-p demande une valeur."
+              case "$2" in *:*) p="$2" ;; *) p="$2:$2" ;; esac
+              # un -p explicite remplace le port du modèle (une seule fois)
+              if [ -n "$preset" ] && [ -z "${ports_custom:-}" ]; then ports=""; fi
+              ports_custom=1
+              ports="$ports -p $p"; shift 2 ;;
+      --ram)  [ $# -ge 2 ] || die "--ram demande une valeur."; ram="$2"; shift 2 ;;
+      --cpus) [ $# -ge 2 ] || die "--cpus demande une valeur."; cpus="$2"; shift 2 ;;
+      -e)     [ $# -ge 2 ] || die "-e demande une valeur."; envs="$envs -e $2"; shift 2 ;;
+      --data) [ $# -ge 2 ] || die "--data demande une valeur."; datapath="$2"; shift 2 ;;
+      --type) [ $# -ge 2 ] || die "--type demande une valeur."; mc_type="$2"; shift 2 ;;
+      --version) [ $# -ge 2 ] || die "--version demande une valeur."; mc_version="$2"; shift 2 ;;
+      --no-pause) mc_pause=0; shift ;;
+      --java) [ $# -ge 2 ] || die "--java demande 8, 11, 17, 21 ou 25."; mc_java="$2"; shift 2 ;;
+      *)      die "option inconnue : $1" ;;
+    esac
+  done
+
+  limit="$ram"
+  if [ "$preset" = minecraft ]; then
+    # Java adapté à la version : les mods anciens plantent souvent avec un Java trop récent.
+    if [ -n "$mc_java" ]; then
+      case "$mc_java" in 8|11|17|21|25) tag="java$mc_java" ;; *) die "--java : 8, 11, 17, 21 ou 25." ;; esac
+    elif [ -n "$mc_version" ]; then
+      case "$mc_version" in
+        1.*) if ver_ge "$mc_version" 1.20.5; then tag=java21
+             elif ver_ge "$mc_version" 1.17; then tag=java17
+             else tag=java8; fi ;;
+        *)   tag=latest ;;
+      esac
+    else
+      tag=latest
+    fi
+    image="docker.io/itzg/minecraft-server:$tag"
+    if [ -n "$mc_type" ]; then
+      case "$mc_type" in
+        vanilla|paper|purpur|fabric|quilt|forge|neoforge|spigot) ;;
+        *) die "type Minecraft inconnu : $mc_type" ;;
+      esac
+      envs="$envs -e TYPE=$(echo "$mc_type" | tr '[:lower:]' '[:upper:]')"
+    fi
+    [ -n "$mc_version" ] && envs="$envs -e VERSION=$mc_version"
+    case "$mc_type" in paper|purpur) envs="$envs -e USE_AIKAR_FLAGS=true" ;; esac
+    # Pause sans joueur : le serveur ne consomme presque plus de processeur.
+    if [ "$mc_pause" = 1 ]; then
+      if [ -z "$mc_version" ] || ver_ge "$mc_version" 1.21.2; then
+        envs="$envs -e PAUSE_WHEN_EMPTY_SECONDS=60"          # pause native (1.21.2+)
+      else
+        # knockd (réveil à la connexion) écoute en mode brut : Podman ne donne pas NET_RAW par défaut.
+        envs="$envs -e ENABLE_AUTOPAUSE=TRUE -e MAX_TICK_TIME=-1 -e AUTOPAUSE_TIMEOUT_EST=600 --cap-add=NET_RAW"
+        case "$mc_type" in paper|purpur) envs="$envs -e JVM_DD_OPTS=disable.watchdog:true" ;; esac
+      fi
+    fi
+    if [ -n "$ram" ]; then
+      envs="$envs -e MEMORY=$ram"
+      limit="$(ram_with_margin "$ram")"
+    fi
+  fi
+
+  extra=""
+  [ -n "$limit" ] && extra="$extra --memory $limit"
+  [ -n "$cpus" ]  && extra="$extra --cpus $cpus"
+  if [ -n "$datapath" ]; then
+    mkdir -p "$DATA_ROOT/$name"
+    extra="$extra -v $DATA_ROOT/$name:$datapath"
+  fi
+
+  echo "Création du serveur '$name' ($image)..."
+  # shellcheck disable=SC2086
+  podman run -d --name "ecos-$name" --label ecos=1 \
+    --restart unless-stopped $ports $envs $extra "$image" >/dev/null
+  echo "Serveur '$name' démarré. Voir : ecos list | ecos logs $name"
+}
+
+cmd_list() {
+  podman ps -a --filter label=ecos=1 \
+    --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+}
+
+svc_state() { if rc-service "$1" status >/dev/null 2>&1; then echo actif; else echo arrêté; fi; }
+
+cmd_status() {
+  # shellcheck source=/dev/null
+  . /usr/local/lib/ecos/common.sh
+  echo "ECOS $(cat /etc/ecos/version 2>/dev/null || echo '?') - $(hostname) - Alpine $(cat /etc/alpine-release)"
+  up="$(cut -d. -f1 /proc/uptime)"
+  echo "Allumé depuis : $((up / 86400)) j $((up % 86400 / 3600)) h $((up % 3600 / 60)) min   charge : $(cut -d' ' -f1-3 /proc/loadavg)"
+  free -m | awk 'NR == 2 {printf "RAM : %s Mo utilisés / %s Mo\n", $3, $2}'
+  df -h / | awk 'NR == 2 {printf "Disque système : %s / %s (%s)\n", $3, $2, $5}'
+  for b in /sys/class/power_supply/BAT*; do
+    [ -r "$b/capacity" ] && echo "Batterie : $(cat "$b/capacity") % ($(cat "$b/status"))"
+  done
+  t=/sys/class/thermal/thermal_zone0/temp
+  [ -r "$t" ] && echo "Température CPU : $(( $(cat "$t") / 1000 )) °C"
+  if [ -r /run/ecos-energy.now ]; then
+    read -r _ _ _ _ e w _ src < /run/ecos-energy.now || true
+    wn="$(awk -v w="${w:-0}" 'BEGIN {printf "%.1f", w / 1000}')"
+    wh="$(awk -v e="${e:-0}" 'BEGIN {printf "%.1f", e / 3600000}')"
+    echo "Consommation : $wn W ($src), $wh Wh depuis le début de l'heure (ecos power report)"
+  fi
+  [ -f /run/ecos-reboot-needed ] && echo "!! Redémarrage nécessaire (nouveau noyau installé)"
+  echo
+  if [ -f /etc/ecos/data.conf ]; then
+    if data_unlocked; then echo "Données chiffrées : déverrouillées"; else echo "Données chiffrées : VERROUILLÉES -> ecos data unlock"; fi
+  else
+    echo "Données chiffrées : pas encore créées -> ecos data init"
+  fi
+  printf 'SSH : %s   pare-feu : %s   ' "$(svc_state sshd)" \
+    "$(nft list table inet ecos >/dev/null 2>&1 && echo actif || echo INACTIF)"
+  if [ -f /etc/wireguard/wg0.conf ]; then
+    echo "VPN : $(svc_state wg-quick.wg0) ($(grep -c '^# ecos: ' /etc/wireguard/wg0.conf) appareil(s))"
+  else
+    echo "VPN : non configuré"
+  fi
+  for s in $(data_services); do printf '  %-14s %s\n' "$s" "$(svc_state "$s")"; done
+  if command -v podman >/dev/null 2>&1; then
+    echo "Serveurs : $(podman ps -q --filter label=ecos=1 | wc -l) en marche / $(podman ps -aq --filter label=ecos=1 | wc -l)"
+  fi
+}
+
+main() {
+  [ $# -ge 1 ] || { usage; exit 0; }
+  cmd="$1"; shift
+  case "$cmd" in
+    -h|--help|help) usage; exit 0 ;;
+  esac
+  [ "$cmd" = upgrade ] && exec /usr/local/bin/ecos-update upgrade "$@"
+  for m in $MODULES; do
+    [ "$cmd" = "$m" ] && exec "/usr/local/bin/ecos-$m" "$@"
+  done
+  need_root
+  case "$cmd" in
+    status)  cmd_status; exit 0 ;;
+  esac
+  need_podman
+  case "$cmd" in
+    new)     cmd_new "$@" ;;
+    list|ls) cmd_list ;;
+    start|stop|restart)
+             [ $# -ge 1 ] || die "nom du serveur manquant."
+             podman "$cmd" "ecos-$1" >/dev/null && echo "$1 : $cmd OK" ;;
+    logs)    [ $# -ge 1 ] || die "nom du serveur manquant."; podman logs -f "ecos-$1" ;;
+    rm)      [ $# -ge 1 ] || die "nom du serveur manquant."
+             podman rm -f "ecos-$1" >/dev/null
+             if [ "${2:-}" = "--purge" ]; then rm -rf "${DATA_ROOT:?}/$1"; echo "$1 supprimé (données effacées)."
+             else echo "$1 supprimé (données conservées dans $DATA_ROOT/$1)."; fi ;;
+    *)       die "commande inconnue : $cmd (voir : ecos help)" ;;
+  esac
+}
+
+main "$@"

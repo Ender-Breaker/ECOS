@@ -1,0 +1,152 @@
+#!/bin/sh
+# ecos-vpn : VPN WireGuard d'ECOS (accès sécurisé au drive, aux mots de passe et au SSH).
+# Les appareils n'envoient dans le tunnel que le trafic vers le serveur (économie de batterie).
+set -eu
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/common.sh
+
+WG_DIR=/etc/wireguard
+WG_CONF="$WG_DIR/wg0.conf"
+
+usage() {
+  cat <<'EOF'
+Usage : ecos-vpn <commande>
+
+  init                      crée le VPN (serveur en 10.8.0.1)
+  add <appareil> [--file]   ajoute un appareil : affiche sa config + QR code
+                            (--file : copie aussi la config dans ton dossier, pour FileZilla)
+  rm <appareil>             retire un appareil
+  list                      appareils et dernière connexion
+
+Apps WireGuard gratuites : Windows (.exe), Android, iOS.
+EOF
+}
+
+need_vpn() { [ -f "$WG_CONF" ] || die "VPN non initialisé : ecos vpn init."; }
+
+reload_wg() {
+  if ip link show wg0 >/dev/null 2>&1; then
+    tmp="$(mktemp)"
+    wg-quick strip wg0 > "$tmp"
+    wg syncconf wg0 "$tmp"
+    rm -f "$tmp"
+  else
+    rc-service wg-quick.wg0 start >/dev/null
+  fi
+}
+
+do_init() {
+  need_cmd wg
+  need_cmd wg-quick
+  [ -f "$WG_CONF" ] && die "VPN déjà initialisé ($WG_CONF)."
+  umask 077
+  mkdir -p "$WG_DIR"
+  priv="$(wg genkey)"
+  cat > "$WG_CONF" <<EOF
+# VPN ECOS (généré par ecos-vpn). Appareils : blocs "# ecos: <nom>".
+[Interface]
+Address = $ECOS_VPN_IP/24
+ListenPort = $WG_PORT
+PrivateKey = $priv
+EOF
+  echo "$priv" | wg pubkey > "$WG_DIR/server.pub"
+  [ -e /etc/init.d/wg-quick.wg0 ] || ln -s wg-quick /etc/init.d/wg-quick.wg0
+  svc_enable wg-quick.wg0
+  rc-service wg-quick.wg0 start >/dev/null
+  echo "VPN actif : serveur $ECOS_VPN_IP, port udp/$WG_PORT."
+  [ -n "$ECOS_ENDPOINT" ] || warn "ECOS_ENDPOINT vide dans $ECOS_CONF : pour l'utiliser hors de chez toi, indique l'IP publique ou le nom DynDNS de ta box et ouvre udp/$WG_PORT vers ce serveur."
+}
+
+next_ip() {
+  n=2
+  while grep -q "AllowedIPs = $WG_NET.$n/32" "$WG_CONF"; do n=$((n + 1)); done
+  [ "$n" -le 254 ] || die "plus d'adresse libre dans $WG_NET.0/24."
+  echo "$WG_NET.$n"
+}
+
+do_add() {
+  need_vpn
+  name="${1:-}"; tofile="${2:-}"
+  case "$name" in ''|*[!a-zA-Z0-9_-]*) die "nom d'appareil invalide (lettres, chiffres, - et _)." ;; esac
+  grep -qx "# ecos: $name" "$WG_CONF" && die "l'appareil '$name' existe déjà."
+
+  umask 077
+  ip="$(next_ip)"
+  priv="$(wg genkey)"
+  pub="$(echo "$priv" | wg pubkey)"
+  psk="$(wg genpsk)"
+  endpoint="${ECOS_ENDPOINT:-$(main_ip)}"
+
+  printf '\n# ecos: %s\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s/32\n' \
+    "$name" "$pub" "$psk" "$ip" >> "$WG_CONF"
+  reload_wg
+
+  client="$(mktemp)"
+  cat > "$client" <<EOF
+[Interface]
+PrivateKey = $priv
+Address = $ip/32
+
+[Peer]
+PublicKey = $(cat "$WG_DIR/server.pub")
+PresharedKey = $psk
+Endpoint = $endpoint:$WG_PORT
+AllowedIPs = $ECOS_VPN_IP/32
+EOF
+  echo "Appareil '$name' ajouté ($ip). Configuration (affichée une seule fois) :"
+  echo "------------------------------------------------------------"
+  cat "$client"
+  echo "------------------------------------------------------------"
+  if command -v qrencode >/dev/null 2>&1; then
+    echo "Téléphone : app WireGuard > + > Scanner un QR code"
+    qrencode -t ansiutf8 < "$client"
+  fi
+  if [ "$tofile" = "--file" ]; then
+    u="$(invoking_user)"; h="$(user_home "$u")"
+    if [ -n "$h" ] && [ -d "$h" ]; then
+      cp "$client" "$h/vpn-$name.conf"
+      chown "$u" "$h/vpn-$name.conf"; chmod 600 "$h/vpn-$name.conf"
+      echo "Fichier : $h/vpn-$name.conf (à importer dans WireGuard puis SUPPRIMER du serveur)"
+    fi
+  fi
+  rm -f "$client"
+}
+
+do_rm() {
+  need_vpn
+  name="${1:-}"
+  grep -qx "# ecos: $name" "$WG_CONF" || die "appareil inconnu : $name"
+  # Les blocs d'appareils sont séparés par une ligne vide (mode paragraphe d'awk).
+  awk -v n="# ecos: $name" 'BEGIN {RS = ""; ORS = "\n\n"} index($0, n "\n") != 1' "$WG_CONF" > "$WG_CONF.tmp"
+  chmod 600 "$WG_CONF.tmp"
+  mv "$WG_CONF.tmp" "$WG_CONF"
+  reload_wg
+  echo "Appareil '$name' retiré."
+}
+
+do_list() {
+  need_vpn
+  now="$(date +%s)"
+  awk '/^# ecos: / {name = $3} /^PublicKey/ {pub = $3} /^AllowedIPs/ && name {print name, pub, $3; name = ""}' "$WG_CONF" |
+  while read -r name pub ip; do
+    hs="$(wg show wg0 latest-handshakes 2>/dev/null | awk -v k="$pub" '$1 == k {print $2}')"
+    if [ -n "$hs" ] && [ "$hs" != 0 ]; then
+      st="dernière connexion il y a $(( (now - hs) / 60 )) min"
+    else
+      st="jamais connecté"
+    fi
+    printf '%-18s %-16s %s\n' "$name" "${ip%/32}" "$st"
+  done
+}
+
+[ $# -ge 1 ] || { usage; exit 0; }
+case "$1" in -h|--help|help) usage; exit 0 ;; esac
+need_root
+cmd="$1"; shift
+case "$cmd" in
+  init) do_init ;;
+  add)  do_add "${1:-}" "${2:-}" ;;
+  rm)   do_rm "${1:-}" ;;
+  list) do_list ;;
+  *)    usage; exit 1 ;;
+esac

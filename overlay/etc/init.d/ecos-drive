@@ -1,0 +1,35 @@
+#!/sbin/openrc-run
+# Drive Seafile d'ECOS (pod Podman "ecos-drive"). Démarré par "ecos data unlock".
+
+description="ECOS : drive Seafile"
+
+depend() {
+	need cgroups net
+	after caddy ecos-containers
+}
+
+start() {
+	ebegin "Démarrage du drive (Seafile)"
+	if ! podman pod exists ecos-drive; then
+		eend 1 "pod absent : ecos app install drive"
+		return 1
+	fi
+	podman start ecos-drive-db ecos-drive-redis >/dev/null || { eend 1; return 1; }
+	i=0
+	until podman exec ecos-drive-db healthcheck.sh --connect >/dev/null 2>&1; do
+		i=$((i + 1))
+		if [ "$i" -ge 60 ]; then
+			eend 1 "MariaDB ne répond pas"
+			return 1
+		fi
+		sleep 2
+	done
+	podman start ecos-drive-app >/dev/null
+	eend $?
+}
+
+stop() {
+	ebegin "Arrêt du drive"
+	podman pod stop -t 30 ecos-drive >/dev/null 2>&1
+	eend 0
+}

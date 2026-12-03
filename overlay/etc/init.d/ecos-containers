@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+# Démarre au boot les conteneurs ECOS (politique always / unless-stopped).
+# Remplace le service "podman" d'Alpine, qui laisse tourner l'API Podman en permanence
+# (~40-60 Mo de RAM) : ici aucun démon ne reste en mémoire.
+
+description="ECOS : conteneurs au démarrage, sans démon Podman"
+
+depend() {
+	need cgroups net
+	after nftables firewall
+}
+
+start() {
+	ebegin "Démarrage des conteneurs ECOS"
+	mount --make-rshared / 2>/dev/null
+	podman start --all --filter restart-policy=always >/dev/null 2>&1
+	podman start --all --filter restart-policy=unless-stopped >/dev/null 2>&1
+	eend 0
+}
+
+stop() {
+	ebegin "Arrêt des conteneurs ECOS"
+	podman stop --all -t 20 >/dev/null 2>&1
+	eend 0
+}

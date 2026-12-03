@@ -1,0 +1,53 @@
+#!/bin/sh
+# Collecteur de consommation d'ECOS (lancé par le service ecos-energy).
+# Relève la puissance chaque minute, cumule en mémoire et écrit une ligne par heure
+# dans /var/lib/ecos/energy/AAAA-MM.csv : très peu d'écritures disque.
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/common.sh
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/energy.sh
+
+IV="${ECOS_ENERGY_INTERVAL:-60}"
+DIR="${ECOS_ENERGY_DIR:-/var/lib/ecos/energy}"
+NOW=/run/ecos-energy.now
+mkdir -p "$DIR"
+
+reset_acc() { SECS_CS=0; CPU_MJ=0; TOT_MJ=0; LOAD_SUM=0; N=0; BAT_CS=0; }
+
+flush() {
+  [ "$SECS_CS" -gt 0 ] || return 0
+  f="$DIR/$(date '+%Y-%m').csv"
+  [ -f "$f" ] || echo "heure,secondes,cpu_wh,total_wh,source,charge_pct,batterie_s" > "$f"
+  awk -v h="$HOUR" -v s="$SECS_CS" -v c="$CPU_MJ" -v t="$TOT_MJ" -v src="$SRC" \
+      -v l="$LOAD_SUM" -v n="$N" -v b="$BAT_CS" \
+      'BEGIN {printf "%s,%d,%.4f,%.4f,%s,%d,%d\n", h, s / 100, c / 3600000, t / 3600000, src, (n ? l / n : 0), b / 100}' >> "$f"
+  reset_acc
+}
+
+trap 'flush; rm -f "$NOW"; exit 0' INT TERM
+
+energy_init
+reset_acc
+SRC=base
+HOUR="$(date '+%Y-%m-%d %H')"
+
+while :; do
+  sleep "$IV" &
+  wait $!
+  sample
+  compute_power
+  next_sample
+  SECS_CS=$((SECS_CS + D_CS))
+  CPU_MJ=$((CPU_MJ + CPU_MW * D_CS / 100))
+  TOT_MJ=$((TOT_MJ + TOT_MW * D_CS / 100))
+  LOAD_SUM=$((LOAD_SUM + LOAD)); N=$((N + 1))
+  [ "$SRC" = batterie ] && BAT_CS=$((BAT_CS + D_CS))
+  # État courant en mémoire (tmpfs) pour ecos power status/report.
+  echo "$HOUR $SECS_CS $CPU_MJ $TOT_MJ $TOT_MW $CPU_MW $SRC" > "$NOW"
+  h="$(date '+%Y-%m-%d %H')"
+  if [ "$h" != "$HOUR" ]; then
+    flush
+    HOUR="$h"
+    load_power_conf   # prise en compte d'une nouvelle calibration
+  fi
+done

@@ -1,15 +1,18 @@
 #!/bin/sh
-# ecos-install : installe ECOS sur disque (mode "sys" d'Alpine), puis copie
-# l'identité ECOS (bannière, ecos-setup) sur le système installé.
+# ecos-install : installe ECOS sur disque (mode "sys" d'Alpine), crée le compte
+# administrateur (doas) et copie ECOS sur le système installé.
 # Usage : ecos-install [/dev/disque]     (défaut : premier disque détecté)
 # ATTENTION : le disque cible est ENTIÈREMENT EFFACÉ.
+# Pour un vrai PC, utiliser l'ISO "standard" (noyau lts + firmwares), pas "virt".
 set -eu
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/common.sh
 
 [ "$(id -u)" -eq 0 ] || { echo "Lancer en root."; exit 1; }
 
 DISK="${1:-}"
 if [ -z "$DISK" ]; then
-  for d in /dev/vda /dev/sda /dev/nvme0n1; do
+  for d in /dev/nvme0n1 /dev/sda /dev/vda; do
     [ -b "$d" ] && { DISK="$d"; break; }
   done
 fi
@@ -23,31 +26,56 @@ printf "Tape OUI pour continuer : "
 read -r ans
 [ "$ans" = "OUI" ] || { echo "Annulé."; exit 1; }
 
+while :; do
+  printf "Nom du compte administrateur (minuscules, ex. admin) : "
+  read -r ADMIN
+  case "$ADMIN" in
+    root|'') echo "Nom invalide." ;;
+    *[!a-z0-9_-]*) echo "Minuscules, chiffres, - et _ uniquement." ;;
+    [a-z]*) break ;;
+    *) echo "Doit commencer par une lettre." ;;
+  esac
+done
+
+# Interface réseau : la première filaire (eth*/en*), sinon la première trouvée.
+IFACE="$(ip -o link | awk -F': ' '$2 ~ /^(eth|en)/ {print $2; exit}')"
+[ -n "$IFACE" ] || IFACE="$(ip -o link | awk -F': ' '$2 != "lo" {print $2; exit}')"
+IFACE="${IFACE%%@*}"
+echo "Interface réseau : ${IFACE:-aucune} (un câble Ethernet est recommandé)"
+if ! ip route | grep -q '^default'; then
+  ip link set "$IFACE" up 2>/dev/null || true
+  udhcpc -i "$IFACE" -n -q -t 5 >/dev/null 2>&1 || true
+fi
+
+printf "Recherche du miroir de paquets le plus rapide... "
+MIRROR="$(best_mirror)"
+REPO="$MIRROR/v$(cut -d. -f1,2 /etc/alpine-release)"
+echo "$MIRROR"
+
 cat > /tmp/ecos-answers <<EOF
 KEYMAPOPTS="fr fr"
-HOSTNAMEOPTS="-n ecos"
+HOSTNAMEOPTS="ecos"
 INTERFACESOPTS="auto lo
 iface lo inet loopback
 
-auto eth0
-iface eth0 inet dhcp
+auto $IFACE
+iface $IFACE inet dhcp
 "
 DNSOPTS="-n 1.1.1.1"
-TIMEZONEOPTS="-z Europe/Paris"
+TIMEZONEOPTS="Europe/Paris"
 PROXYOPTS="none"
-APKREPOSOPTS="-c -1"
-SSHDOPTS="-c openssh"
-NTPOPTS="-c busybox"
+APKREPOSOPTS="$REPO/main $REPO/community"
 USEROPTS="none"
+SSHDOPTS="openssh"
+NTPOPTS="busybox"
 DISKOPTS="-m sys $DISK"
 EOF
 
-# Le mot de passe root sera demandé par setup-alpine.
+echo "setup-alpine va demander le mot de passe de root (console uniquement : SSH root sera interdit)."
 export ERASE_DISKS="$DISK"
 setup-alpine -f /tmp/ecos-answers
 
-# Copie de l'identité ECOS sur le système installé.
-echo "Copie de l'identité ECOS..."
+# Recherche de la partition système installée.
 mkdir -p /mnt
 found=""
 for part in "$DISK"[0-9]* "$DISK"p[0-9]*; do
@@ -56,17 +84,32 @@ for part in "$DISK"[0-9]* "$DISK"p[0-9]*; do
   if [ -f /mnt/etc/alpine-release ]; then found="$part"; break; fi
   umount /mnt
 done
+[ -n "$found" ] || { echo "Système installé introuvable sur $DISK : finir à la main."; exit 1; }
 
-if [ -n "$found" ]; then
-  mkdir -p /mnt/usr/local/bin
-  cp /etc/motd /mnt/etc/motd
-  cp /usr/local/bin/ecos-setup /mnt/usr/local/bin/ecos-setup
-  chmod 755 /mnt/usr/local/bin/ecos-setup
-  umount /mnt
-  echo "Identité ECOS copiée sur $found."
-else
-  echo "Système installé introuvable sur $DISK : copie ignorée (lancer ecos-setup manuellement)."
-fi
+echo "Copie d'ECOS sur $found..."
+mkdir -p /mnt/usr/local/bin /mnt/usr/local/lib /mnt/etc/ecos /mnt/etc/periodic/weekly
+cp /usr/local/bin/ecos /usr/local/bin/ecos-* /mnt/usr/local/bin/
+cp -r /usr/local/lib/ecos /mnt/usr/local/lib/
+cp -r /etc/ecos/. /mnt/etc/ecos/
+cp /etc/init.d/ecos-* /mnt/etc/init.d/
+cp /etc/periodic/weekly/ecos-update /mnt/etc/periodic/weekly/
+cp /etc/motd /mnt/etc/motd
+chmod 755 /mnt/usr/local/bin/ecos* /mnt/etc/init.d/ecos-* /mnt/etc/periodic/weekly/ecos-update \
+  /mnt/usr/local/lib/ecos/energy-collector
+
+echo "Création du compte administrateur '$ADMIN'..."
+for d in dev proc sys; do mount --bind "/$d" "/mnt/$d"; done
+cp /etc/resolv.conf /mnt/etc/resolv.conf 2>/dev/null || true
+chroot /mnt apk add -q doas || echo "Avertissement : doas non installé (apk add doas après redémarrage)."
+mkdir -p /mnt/etc/doas.d
+echo "permit persist :wheel" > /mnt/etc/doas.d/20-wheel.conf
+chroot /mnt adduser -D -s /bin/sh "$ADMIN"
+chroot /mnt addgroup "$ADMIN" wheel
+echo "Mot de passe de '$ADMIN' (utilisé pour SSH, FileZilla et doas) :"
+until chroot /mnt passwd "$ADMIN"; do echo "Réessaie."; done
+for d in sys proc dev; do umount "/mnt/$d"; done
+umount /mnt
 
 echo
-echo "Installation terminée. Retire l'ISO, redémarre, puis lance : ecos-setup"
+echo "Installation terminée. Retire l'ISO et redémarre, puis connecte-toi avec '$ADMIN' :"
+echo "  doas ecos setup"

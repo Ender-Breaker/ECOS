@@ -1,0 +1,198 @@
+#!/bin/sh
+# ecos-secure : durcissement du serveur (SSH, pare-feu, noyau, mises à jour).
+set -eu
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/common.sh
+
+SSHD_MAIN=/etc/ssh/sshd_config
+SSHD_DROPIN=/etc/ssh/sshd_config.d/10-ecos.conf
+
+usage() {
+  cat <<'EOF'
+Usage : ecos-secure <commande>
+
+  apply           applique tout : SSH, pare-feu, noyau (sysctl), mises à jour
+  firewall        régénère et recharge le pare-feu (après changement de ecos.conf)
+  ssh-keys-only   admins : connexion SSH par clé uniquement (mot de passe refusé)
+  ssh-passwords   admins : réautorise le mot de passe
+  status          résumé de la sécurité
+EOF
+}
+
+wheel_members() { awk -F: '$1 == "wheel" {print $4}' /etc/group; }
+
+apply_ssh() {
+  command -v sshd >/dev/null 2>&1 || apk add -q openssh
+  addgroup -S ecos-sftp 2>/dev/null || true
+  mkdir -p /etc/ssh/sshd_config.d
+
+  if [ -n "$(wheel_members)" ]; then
+    root_login=no
+    allow="AllowGroups wheel ecos-sftp"
+  else
+    root_login=prohibit-password
+    allow=""
+    warn "aucun compte admin (groupe wheel) : root garde l'accès SSH, par clé uniquement."
+  fi
+  admin_pw=yes
+  [ -f /etc/ecos/ssh-keys-only ] && admin_pw=no
+
+  cat > "$SSHD_DROPIN" <<EOF
+# Généré par ecos-secure. Protection anti-force brute : PerSourcePenalties (actif par défaut).
+PermitRootLogin $root_login
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+X11Forwarding no
+AllowAgentForwarding no
+MaxAuthTries 3
+MaxSessions 4
+LoginGraceTime 30
+ClientAliveInterval 300
+ClientAliveCountMax 2
+$allow
+EOF
+
+  # Les blocs Match vont à la fin du fichier principal : placés dans un fichier
+  # inclus en tête, ils captureraient toute la suite de la configuration.
+  cp "$SSHD_MAIN" "$SSHD_MAIN.ecos-bak"
+  tmp="$(mktemp)"
+  sed '/^# BEGIN ECOS/,/^# END ECOS/d' "$SSHD_MAIN" > "$tmp"
+  cat >> "$tmp" <<EOF
+# BEGIN ECOS (généré par ecos-secure)
+Match Group ecos-sftp
+	ChrootDirectory $ECOS_DATA/sftp/%u
+	ForceCommand internal-sftp -d /fichiers
+	AllowTcpForwarding no
+	PermitTTY no
+	X11Forwarding no
+Match Group wheel
+	PasswordAuthentication $admin_pw
+# END ECOS
+EOF
+  cat "$tmp" > "$SSHD_MAIN"
+  rm -f "$tmp"
+
+  ssh-keygen -A >/dev/null 2>&1 || true
+  if ! sshd -t; then
+    cp "$SSHD_MAIN.ecos-bak" "$SSHD_MAIN"
+    rm -f "$SSHD_DROPIN"
+    die "configuration SSH invalide : ancienne configuration restaurée."
+  fi
+  svc_enable sshd
+  if svc_running sshd; then rc-service sshd reload >/dev/null; else rc-service sshd start >/dev/null; fi
+  echo "SSH : root=$root_login, mot de passe admins=$admin_pw, SFTP chrooté pour le groupe ecos-sftp"
+}
+
+apply_firewall() {
+  command -v nft >/dev/null 2>&1 || apk add -q nftables
+  check_access_conf
+  pub=""
+  [ "$ECOS_ACCESS" = public ] && pub='tcp dport { 80, 443 } accept comment "HTTPS public (Caddy)"'
+
+  cat > /etc/nftables.nft.new <<EOF
+#!/usr/sbin/nft -f
+# Généré par ecos-secure. Règles perso : /etc/nftables.d/*.nft
+# Pas de "flush ruleset" : les règles de Podman (netavark) doivent être conservées.
+table inet ecos
+delete table inet ecos
+table inet ecos {
+	chain input {
+		type filter hook input priority 0; policy drop;
+		iif "lo" accept
+		ct state established,related accept
+		ct state invalid drop
+		meta l4proto { icmp, ipv6-icmp } accept
+		tcp dport 22 accept comment "SSH / SFTP"
+		udp dport $WG_PORT accept comment "VPN WireGuard"
+		iifname "wg0" accept comment "appareils du VPN"
+		iifname "podman*" meta l4proto { tcp, udp } th dport 53 accept comment "DNS des conteneurs"
+		$pub
+	}
+	chain forward {
+		type filter hook forward priority 0; policy drop;
+		ct state established,related accept
+		iifname "podman*" accept
+		oifname "podman*" accept
+	}
+}
+include "/etc/nftables.d/*.nft"
+EOF
+  mkdir -p /etc/nftables.d
+  nft -c -f /etc/nftables.nft.new || { rm -f /etc/nftables.nft.new; die "règles de pare-feu invalides."; }
+  mv /etc/nftables.nft.new /etc/nftables.nft
+  # Chargement direct : "rc-service nftables reload" viderait aussi les règles de Podman.
+  nft -f /etc/nftables.nft
+  svc_enable nftables boot
+  echo "Pare-feu : entrées bloquées sauf SSH, VPN (udp/$WG_PORT)$( [ -n "$pub" ] && echo ", HTTPS 80/443")"
+}
+
+apply_sysctl() {
+  mkdir -p /etc/sysctl.d
+  cat > /etc/sysctl.d/20-ecos-secure.conf <<'EOF'
+# Généré par ecos-secure : durcissement du noyau.
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+kernel.unprivileged_bpf_disabled = 1
+net.core.bpf_jit_harden = 2
+kernel.yama.ptrace_scope = 1
+fs.protected_symlinks = 1
+fs.protected_hardlinks = 1
+fs.protected_fifos = 2
+fs.protected_regular = 2
+fs.suid_dumpable = 0
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+EOF
+  sysctl -e -q -p /etc/sysctl.d/20-ecos-secure.conf >/dev/null 2>&1 || true
+  svc_enable sysctl boot
+  echo "Noyau : durcissement sysctl appliqué"
+}
+
+apply_updates() {
+  svc_enable crond
+  rc-service crond start >/dev/null 2>&1 || true
+  if [ "$AUTO_UPDATE" = 1 ]; then echo "Mises à jour : automatiques chaque semaine (journal : /var/log/ecos-update.log)"
+  else echo "Mises à jour : automatiques désactivées (AUTO_UPDATE=0)"; fi
+}
+
+keys_only() {
+  for u in $(wheel_members | tr ',' ' '); do
+    h="$(user_home "$u")"
+    [ -s "$h/.ssh/authorized_keys" ] && { touch /etc/ecos/ssh-keys-only; apply_ssh; return; }
+  done
+  die "aucun admin n'a de clé dans ~/.ssh/authorized_keys : activation refusée (risque de blocage)."
+}
+
+do_status() {
+  echo "== SSH"
+  sshd -T 2>/dev/null | grep -E '^(permitrootlogin|passwordauthentication|allowgroups|maxauthtries) ' || echo "sshd absent"
+  echo "== Pare-feu"
+  if nft list table inet ecos >/dev/null 2>&1; then echo "table inet ecos chargée (entrées bloquées par défaut)"; else echo "NON CHARGÉ"; fi
+  echo "== Noyau"
+  for k in kernel.kptr_restrict kernel.dmesg_restrict net.ipv4.tcp_syncookies; do
+    printf '%s = %s\n' "$k" "$(sysctl -n "$k" 2>/dev/null || echo n/d)"
+  done
+  echo "== Mises à jour automatiques : $( [ "$AUTO_UPDATE" = 1 ] && echo oui || echo non)"
+}
+
+[ $# -ge 1 ] || { usage; exit 0; }
+case "$1" in
+  -h|--help|help) usage; exit 0 ;;
+esac
+need_root
+case "$1" in
+  apply)         apply_ssh; apply_firewall; apply_sysctl; apply_updates ;;
+  firewall)      apply_firewall ;;
+  ssh-keys-only) keys_only ;;
+  ssh-passwords) rm -f /etc/ecos/ssh-keys-only; apply_ssh ;;
+  status)        do_status ;;
+  *)             usage; exit 1 ;;
+esac

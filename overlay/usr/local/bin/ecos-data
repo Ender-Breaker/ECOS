@@ -1,0 +1,148 @@
+#!/bin/sh
+# ecos-data : volume de données chiffré (LUKS2) d'ECOS.
+# Toutes les données (drive, mots de passe, SFTP, secrets) y sont stockées.
+# Au démarrage il reste verrouillé : on le déverrouille par SSH (ecos data unlock),
+# ce qui démarre les services qui en dépendent.
+set -eu
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/common.sh
+
+DATA_CONF=/etc/ecos/data.conf
+MAPPER=ecos-data
+DEV="/dev/mapper/$MAPPER"
+IMG_DEFAULT=/var/lib/ecos/data.img
+
+usage() {
+  cat <<'EOF'
+Usage : ecos-data <commande>
+
+  init [taille|/dev/disque]   crée le volume chiffré (ex. 200G, ou un disque entier)
+  unlock                      déverrouille, monte et démarre les services
+  lock                        arrête les services, démonte et verrouille
+  status                      état du volume
+  passwd                      ajoute / change une phrase de passe
+  backup-header <fichier>     sauvegarde l'en-tête LUKS (à garder hors du serveur)
+
+Sans la phrase de passe ET sans sauvegarde de l'en-tête, les données sont
+définitivement perdues : notez la phrase de passe en lieu sûr.
+EOF
+}
+
+load_conf() {
+  [ -f "$DATA_CONF" ] || die "aucun volume : lancer d'abord ecos data init."
+  # shellcheck source=/dev/null
+  . "$DATA_CONF"
+  [ -n "${DATA_TARGET:-}" ] || die "$DATA_CONF invalide."
+}
+
+is_open() { [ -b "$DEV" ]; }
+
+start_services() {
+  for s in $(data_services); do
+    rc-service "$s" start >/dev/null 2>&1 && echo "  $s : démarré" || warn "$s n'a pas démarré (voir : rc-service $s status)"
+  done
+}
+
+stop_services() {
+  # Ordre inverse du démarrage.
+  for s in $(data_services | sed '1!G;h;$!d'); do
+    rc-service "$s" stop >/dev/null 2>&1 || true
+  done
+}
+
+do_init() {
+  need_cmd cryptsetup
+  need_cmd mkfs.ext4
+  [ -f "$DATA_CONF" ] && die "un volume existe déjà ($DATA_CONF)."
+  target="${1:-}"
+
+  if [ -b "$target" ]; then
+    echo "Disque cible : $target - TOUT son contenu sera effacé."
+    printf "Tape OUI pour continuer : "; read -r ans
+    [ "$ans" = OUI ] || die "annulé."
+  else
+    mkdir -p "$(dirname "$IMG_DEFAULT")"
+    avail_mib=$(df -Pm "$(dirname "$IMG_DEFAULT")" | awk 'NR == 2 {print $4}')
+    if [ -z "$target" ]; then
+      size_mib=$((avail_mib * 75 / 100))
+    else
+      size_mib="$(size_to_mib "$target")" || die "taille invalide : $target (ex. 200G)."
+    fi
+    # Marge pour le système et les images de conteneurs (le fichier grossit à l'usage).
+    [ "$size_mib" -le $((avail_mib - 2048)) ] || die "taille trop grande : $avail_mib Mio libres (garder au moins 2 Gio)."
+    [ "$size_mib" -ge 256 ] || die "taille trop petite (minimum 256M)."
+    target="$IMG_DEFAULT"
+    truncate -s $((size_mib * 1048576)) "$target"
+    chmod 600 "$target"
+    echo "Fichier chiffré : $target ($size_mib Mio, alloué au fur et à mesure)"
+  fi
+
+  echo "Choisis la phrase de passe du volume (longue : 5 mots ou plus)."
+  cryptsetup luksFormat --type luks2 -q --verify-passphrase "$target"
+  echo "Ouverture du volume (même phrase de passe) :"
+  cryptsetup open --allow-discards "$target" "$MAPPER"
+  mkfs.ext4 -q -L ecos-data -O quota -E quotatype=usrquota "$DEV"
+  printf 'DATA_TARGET=%s\n' "$target" > "$DATA_CONF"
+
+  mkdir -p "$ECOS_DATA"
+  mount -o noatime,discard,usrquota "$DEV" "$ECOS_DATA"
+  mkdir -p "$ECOS_APPS" "$ECOS_DATA/sftp" "$ECOS_SECRETS"
+  chmod 755 "$ECOS_DATA" "$ECOS_DATA/sftp"
+  chmod 700 "$ECOS_SECRETS"
+  echo "Volume chiffré prêt et monté sur $ECOS_DATA."
+  echo "Conseil : sauvegarder l'en-tête hors du serveur (ecos data backup-header /root/entete.luks)."
+}
+
+do_unlock() {
+  load_conf
+  if data_unlocked; then echo "Déjà déverrouillé."; start_services; return; fi
+  is_open || cryptsetup open --allow-discards "$DATA_TARGET" "$MAPPER"
+  e2fsck -p "$DEV" >/dev/null 2>&1 || warn "vérification du système de fichiers : voir e2fsck -f $DEV"
+  mkdir -p "$ECOS_DATA"
+  mount -o noatime,discard,usrquota "$DEV" "$ECOS_DATA"
+  echo "Volume déverrouillé. Démarrage des services :"
+  start_services
+}
+
+do_lock() {
+  load_conf
+  stop_services
+  if data_unlocked; then
+    umount "$ECOS_DATA" || die "démontage impossible (fichiers ouverts ? voir : fuser -m $ECOS_DATA)."
+  fi
+  is_open && cryptsetup close "$MAPPER"
+  echo "Volume verrouillé."
+}
+
+do_status() {
+  if [ ! -f "$DATA_CONF" ]; then echo "Aucun volume chiffré (ecos data init)."; return; fi
+  load_conf
+  echo "Cible : $DATA_TARGET"
+  if data_unlocked; then
+    echo "État  : DÉVERROUILLÉ, monté sur $ECOS_DATA"
+    df -Ph "$ECOS_DATA" | awk 'NR == 2 {print "Espace : " $3 " utilisés / " $2 " (" $5 ")"}'
+  else
+    echo "État  : VERROUILLÉ (ecos data unlock)"
+  fi
+  if [ -f "$DATA_TARGET" ]; then
+    echo "Place réelle sur le disque : $(du -h "$DATA_TARGET" | cut -f1)"
+  fi
+  echo "Services liés : $(data_services | tr '\n' ' ')"
+}
+
+[ $# -ge 1 ] || { usage; exit 0; }
+case "$1" in -h|--help|help) usage; exit 0 ;; esac
+need_root
+cmd="$1"; shift
+case "$cmd" in
+  init)          do_init "${1:-}" ;;
+  unlock)        do_unlock ;;
+  lock)          do_lock ;;
+  status)        do_status ;;
+  passwd)        load_conf; cryptsetup luksAddKey "$DATA_TARGET"
+                 echo "Phrase ajoutée. Pour retirer l'ancienne : cryptsetup luksRemoveKey $DATA_TARGET" ;;
+  backup-header) [ $# -ge 1 ] || die "fichier de destination manquant."
+                 load_conf; cryptsetup luksHeaderBackup "$DATA_TARGET" --header-backup-file "$1"
+                 chmod 600 "$1"; echo "En-tête sauvegardé : $1 (à copier hors du serveur puis supprimer)." ;;
+  *)             usage; exit 1 ;;
+esac

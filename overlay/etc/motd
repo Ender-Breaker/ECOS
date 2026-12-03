@@ -6,6 +6,11 @@
  | |___| |___| |__| |____) |
  |______\_____\____/|_____/
 
-  ECOS - Eco OS : serveurs a basse consommation
-  Base Alpine Linux 3.24.4
+  ECOS - serveurs, drive et mots de passe, a basse consommation
+
+  ecos status          etat general
+  ecos data unlock     deverrouiller les donnees apres un redemarrage
+  ecos doctor          bilan de sante
+  ecos power watch     consommation electrique en direct
+  ecos help            toutes les commandes
 

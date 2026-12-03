@@ -1,0 +1,186 @@
+#!/bin/sh
+# ecos-user : comptes des personnes hébergées sur ECOS.
+#   drive : compte Seafile (les bibliothèques chiffrées sont protégées par un mot de passe
+#           que seul l'utilisateur connaît)
+#   pass  : invitation Vaultwarden (le mot de passe maître est choisi par l'utilisateur)
+#   sftp  : accès FileZilla optionnel, enfermé dans son dossier, avec quota
+set -eu
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/common.sh
+
+REG=/etc/ecos/users.list   # nom email sftp quota_mib
+
+usage() {
+  cat <<'EOF'
+Usage : ecos-user <commande>
+
+  add <nom> [--email adresse] [--quota 50G] [--sftp]
+                       crée le compte (drive + mots de passe, + SFTP si --sftp)
+  rm <nom> [--purge]   désactive le compte (--purge : supprime aussi ses données)
+  list                 liste les comptes
+  sftp-passwd <nom>    change le mot de passe SFTP
+
+Sans --email, l'identifiant est <nom>@ecos.local.
+EOF
+}
+
+valid_name() {
+  case "$1" in
+    ''|*[!a-z0-9_-]*) return 1 ;;
+    [a-z]*) [ ${#1} -le 31 ] ;;
+    *) return 1 ;;
+  esac
+}
+
+reg_has() { [ -f "$REG" ] && awk -v n="$1" '$1 == n {f = 1} END {exit !f}' "$REG"; }
+reg_get() { awk -v n="$1" -v c="$2" '$1 == n {print $c}' "$REG"; }
+
+# ------------------------------------------------------------- Seafile ----
+seafile_api() { # méthode chemin [arguments curl...]
+  m="$1"; p="$2"; shift 2
+  curl -s -X "$m" -H "Authorization: Token $SEAF_TOKEN" "$@" "http://127.0.0.1:8000$p"
+}
+
+seafile_login() {
+  SEAF_TOKEN=""
+  [ -s "$ECOS_SECRETS/seafile.env" ] && svc_running ecos-drive || return 1
+  e="$(sed -n 's/^INIT_SEAFILE_ADMIN_EMAIL=//p' "$ECOS_SECRETS/seafile.env")"
+  pw="$(sed -n 's/^INIT_SEAFILE_ADMIN_PASSWORD=//p' "$ECOS_SECRETS/seafile.env")"
+  SEAF_TOKEN="$(curl -s --data-urlencode "username=$e" --data-urlencode "password=$pw" \
+    http://127.0.0.1:8000/api2/auth-token/ | jq -r '.token // empty' 2>/dev/null || true)"
+  [ -n "$SEAF_TOKEN" ]
+}
+
+# --------------------------------------------------------- Vaultwarden ----
+vw_cookie() {
+  tokfile="$ECOS_SECRETS/vaultwarden-admin-token"
+  [ -s "$tokfile" ] && svc_running vaultwarden || return 1
+  VW_COOKIE="$(curl -s -o /dev/null -D - --data-urlencode "token=$(cat "$tokfile")" http://127.0.0.1:8222/admin |
+    sed -n 's/^[Ss]et-[Cc]ookie: *\(VW_ADMIN=[^;]*\).*/\1/p' | head -n 1)"
+  [ -n "$VW_COOKIE" ]
+}
+
+vw_user_id() { # email
+  curl -s -H "Cookie: $VW_COOKIE" http://127.0.0.1:8222/admin/users |
+    jq -r --arg e "$1" '.[] | select(.email == $e) | .id' 2>/dev/null | head -n 1
+}
+
+# ---------------------------------------------------------------- add ----
+do_add() {
+  name="${1:-}"; shift || true
+  valid_name "$name" || die "nom invalide (minuscules, chiffres, - et _, commence par une lettre)."
+  reg_has "$name" && die "le compte '$name' existe déjà."
+  email="$name@ecos.local"; quota=""; sftp=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --email) [ $# -ge 2 ] || die "--email demande une adresse."; email="$2"; shift 2 ;;
+      --quota) [ $# -ge 2 ] || die "--quota demande une taille."; quota="$(size_to_mib "$2")" || die "quota invalide : $2"; shift 2 ;;
+      --sftp)  sftp=1; shift ;;
+      *) die "option inconnue : $1" ;;
+    esac
+  done
+  case "$email" in *@*.*) ;; *) die "adresse invalide : $email" ;; esac
+
+  echo "Compte '$name' ($email) :"
+
+  # Drive
+  if seafile_login; then
+    tmp_pw="$(rand 16)"
+    r="$(seafile_api POST /api/v2.1/admin/users/ --data-urlencode "email=$email" \
+         --data-urlencode "password=$tmp_pw" --data-urlencode "name=$name" \
+         ${quota:+-d "quota_total=$quota"})"
+    if echo "$r" | jq -e '.email' >/dev/null 2>&1; then
+      echo "  drive : OK - identifiant $email, mot de passe provisoire $tmp_pw (à changer)"
+    else
+      warn "drive : création refusée par Seafile : $r"
+    fi
+  else
+    echo "  drive : non installé ou arrêté (ignoré)"
+  fi
+
+  # Mots de passe
+  if vw_cookie; then
+    code="$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $VW_COOKIE" \
+      -H 'Content-Type: application/json' -d "{\"email\":\"$email\"}" http://127.0.0.1:8222/admin/invite)"
+    if [ "$code" = 200 ]; then
+      echo "  pass  : invitation créée - créer le compte sur $(pass_url) avec $email"
+      echo "          (le mot de passe maître n'est connu que de l'utilisateur : impossible à récupérer)"
+    else
+      warn "pass : invitation refusée (HTTP $code) - inviter à la main sur $(pass_url)/admin"
+    fi
+  else
+    echo "  pass  : non installé ou arrêté (ignoré)"
+  fi
+
+  # SFTP
+  if [ "$sftp" = 1 ]; then
+    need_data
+    addgroup -S ecos-sftp 2>/dev/null || true
+    adduser -D -H -h /fichiers -s /sbin/nologin -G ecos-sftp "$name"
+    root="$ECOS_DATA/sftp/$name"
+    mkdir -p "$root/fichiers"
+    chown root:root "$root"; chmod 755 "$root"
+    chown "$name:ecos-sftp" "$root/fichiers"; chmod 700 "$root/fichiers"
+    if [ -n "$quota" ] && command -v setquota >/dev/null 2>&1; then
+      setquota -u "$name" 0 $((quota * 1024)) 0 0 "$ECOS_DATA" || warn "quota non appliqué."
+    fi
+    echo "  sftp  : choisis son mot de passe SFTP (FileZilla : sftp://<serveur>, port 22)"
+    passwd "$name"
+  fi
+
+  echo "$name $email $sftp ${quota:-0}" >> "$REG"
+  echo "Compte '$name' créé."
+}
+
+# ----------------------------------------------------------------- rm ----
+do_rm() {
+  name="${1:-}"; purge="${2:-}"
+  reg_has "$name" || die "compte inconnu : $name"
+  email="$(reg_get "$name" 2)"
+
+  if seafile_login; then
+    if [ "$purge" = "--purge" ]; then
+      seafile_api DELETE "/api/v2.1/admin/users/$email/" >/dev/null && echo "  drive : compte et bibliothèques supprimés"
+    else
+      seafile_api PUT "/api/v2.1/admin/users/$email/" -d is_active=false >/dev/null && echo "  drive : compte désactivé"
+    fi
+  fi
+  if vw_cookie; then
+    id="$(vw_user_id "$email")"
+    if [ -n "$id" ]; then
+      if [ "$purge" = "--purge" ]; then act=delete; else act=disable; fi
+      curl -s -o /dev/null -X POST -H "Cookie: $VW_COOKIE" "http://127.0.0.1:8222/admin/users/$id/$act" &&
+        echo "  pass  : compte $( [ "$act" = delete ] && echo supprimé || echo désactivé)"
+    fi
+  fi
+  if [ "$(reg_get "$name" 3)" = 1 ]; then
+    deluser "$name" 2>/dev/null || true
+    if [ "$purge" = "--purge" ]; then rm -rf "${ECOS_DATA:?}/sftp/$name"; echo "  sftp  : compte et fichiers supprimés"
+    else echo "  sftp  : compte supprimé (fichiers gardés dans $ECOS_DATA/sftp/$name)"; fi
+  fi
+  awk -v n="$name" '$1 != n' "$REG" > "$REG.tmp" && mv "$REG.tmp" "$REG"
+  echo "Compte '$name' retiré."
+}
+
+do_list() {
+  [ -s "$REG" ] || { echo "Aucun compte (ecos user add <nom>)."; return; }
+  printf '%-16s %-30s %-5s %s\n' NOM IDENTIFIANT SFTP QUOTA
+  while read -r n e s q; do
+    if [ "$q" = 0 ]; then q="-"; else q="$((q / 1024)) Go"; fi
+    if [ "$s" = 1 ]; then s=oui; else s=non; fi
+    printf '%-16s %-30s %-5s %s\n' "$n" "$e" "$s" "$q"
+  done < "$REG"
+}
+
+[ $# -ge 1 ] || { usage; exit 0; }
+case "$1" in -h|--help|help) usage; exit 0 ;; esac
+need_root
+need_cmd jq
+cmd="$1"; shift
+case "$cmd" in
+  add)         do_add "$@" ;;
+  rm)          do_rm "${1:-}" "${2:-}" ;;
+  list)        do_list ;;
+  sftp-passwd) reg_has "${1:-}" || die "compte inconnu."; passwd "$1" ;;
+  *)           usage; exit 1 ;;
+esac

@@ -1,37 +1,68 @@
 #!/bin/sh
-# ecos-setup : installe la pile conteneurs d'ECOS (Podman + crun) sur Alpine.
+# ecos-setup : prépare ECOS (paquets, conteneurs, sécurité, énergie). Relançable sans risque.
 # Nécessite un accès réseau. À lancer en root.
 set -eu
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/common.sh
+need_root
 
-[ "$(id -u)" -eq 0 ] || { echo "Lancer en root."; exit 1; }
-
-echo "[1/4] Réseau"
+echo "[1/6] Réseau"
 if ! ip route | grep -q '^default'; then
-  printf 'auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet dhcp\n' > /etc/network/interfaces
+  IFACE="$(ip -o link | awk -F': ' '$2 ~ /^(eth|en)/ {print $2; exit}')"
+  IFACE="${IFACE%%@*}"
+  printf 'auto lo\niface lo inet loopback\n\nauto %s\niface %s inet dhcp\n' "${IFACE:-eth0}" "${IFACE:-eth0}" > /etc/network/interfaces
   rc-service networking restart >/dev/null 2>&1 || rc-service networking start || true
   sleep 3
 fi
-ip route | grep -q '^default' || { echo "Pas de réseau (route par défaut absente)."; exit 1; }
+ip route | grep -q '^default' || die "pas de réseau (route par défaut absente)."
 
-echo "[2/4] Dépôts apk"
-V="$(cut -d. -f1,2 /etc/alpine-release)"
-cat > /etc/apk/repositories <<EOF
-https://dl-cdn.alpinelinux.org/alpine/v$V/main
-https://dl-cdn.alpinelinux.org/alpine/v$V/community
-EOF
-apk update
+echo "[2/6] Dépôts apk"
+if grep -qE '^https?://.*/main/?$' /etc/apk/repositories && grep -qE '^https?://.*/community/?$' /etc/apk/repositories; then
+  echo "  dépôts en ligne déjà configurés : conservés"
+else
+  # Système live : miroir au meilleur débit (main + community).
+  M="$(best_mirror)"
+  V="$(cut -d. -f1,2 /etc/alpine-release)"
+  printf '%s/v%s/main\n%s/v%s/community\n' "$M" "$V" "$M" "$V" >> /etc/apk/repositories
+  echo "  miroir : $M"
+fi
+apk update -q
 
-echo "[3/4] Installation de Podman (+ iptables pour le réseau des conteneurs)"
-apk add podman iptables
+echo "[3/6] Paquets"
+apk add -q podman iptables nftables openssh cryptsetup e2fsprogs quota-tools \
+  wireguard-tools wireguard-tools-wg-quick libqrencode-tools curl jq
 
-echo "[4/4] cgroups v2 et services"
-rc-update add cgroups default >/dev/null
-rc-service cgroups start || true
+echo "[4/6] Conteneurs (sans démon résident)"
+svc_enable cgroups
+rc-service cgroups start >/dev/null 2>&1 || true
 modprobe overlay 2>/dev/null || true
-mount --make-rshared / 2>/dev/null || true
-rc-update add podman default >/dev/null
-rc-service podman start || true
+mkdir -p /etc/containers/containers.conf.d
+cat > /etc/containers/containers.conf.d/ecos.conf <<'EOF'
+# Généré par ecos-setup : journaux des conteneurs plafonnés à 10 Mo.
+[containers]
+log_size_max = 10485760
+EOF
+# Le service "podman" d'Alpine garde l'API en mémoire : remplacé par ecos-containers.
+rc-service podman stop >/dev/null 2>&1 || true
+svc_disable podman
+svc_enable ecos-containers
+rc-service ecos-containers start >/dev/null 2>&1 || true
 
-echo
-echo "ECOS : pile conteneurs prête ($(podman --version))."
-echo "Test : podman run --rm docker.io/library/alpine echo ECOS-OK"
+echo "[5/6] Sécurité"
+/usr/local/bin/ecos-secure apply
+
+echo "[6/6] Énergie"
+/usr/local/bin/ecos-power install || warn "réglages énergie incomplets (relancer : ecos power install)."
+
+mkdir -p /var/lib/ecos/servers
+cat <<EOF
+
+ECOS est prêt ($(podman --version)).
+Étapes suivantes :
+  ecos data init            crée le volume chiffré (phrase de passe demandée)
+  ecos vpn init             crée le VPN, puis : ecos vpn add telephone
+  ecos app install pass     mots de passe (Vaultwarden)
+  ecos app install drive    drive chiffré (Seafile)
+  ecos user add <nom>       compte d'une personne
+  ecos status               état général
+EOF

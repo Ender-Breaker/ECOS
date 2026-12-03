@@ -1,0 +1,374 @@
+#!/bin/sh
+# ecos-app : services d'ECOS derrière Caddy (HTTPS).
+#   pass  : gestionnaire de mots de passe Vaultwarden (apps Bitwarden), natif, ~20 Mo de RAM
+#   drive : drive Seafile (bibliothèques chiffrées côté client), pod Podman
+# Toutes les données sont dans le volume chiffré (ecos data).
+set -eu
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/common.sh
+
+CADDY_SITES=/etc/caddy/sites
+POD=ecos-drive
+SEAFILE_IMAGE=docker.io/seafileltd/seafile-mc:13.0-latest
+MARIADB_IMAGE=docker.io/library/mariadb:10.11
+REDIS_IMAGE=docker.io/library/redis:7-alpine
+
+usage() {
+  cat <<'EOF'
+Usage : ecos-app <commande>
+
+  install pass|drive          installe le service
+  remove pass|drive [--purge] retire le service (--purge : efface ses données)
+  update drive                met à jour Seafile (données conservées)
+  status                      état et consommation des services
+  info                        adresses et identifiants administrateur
+  ca                          certificat à installer sur les appareils (mode vpn)
+EOF
+}
+
+# ---------------------------------------------------------------- Caddy ----
+caddy_reload() {
+  if svc_running caddy; then rc-service caddy reload >/dev/null 2>&1; else rc-service caddy start >/dev/null 2>&1; fi
+}
+
+ensure_caddy() {
+  command -v caddy >/dev/null 2>&1 || apk add -q caddy
+  mkdir -p "$CADDY_SITES" "$ECOS_APPS/caddy"
+  chown caddy:caddy "$ECOS_APPS/caddy"
+  chmod 700 "$ECOS_APPS/caddy"
+  # Certificats et autorité interne dans le volume chiffré.
+  cat > /etc/conf.d/caddy <<EOF
+# Généré par ecos-app : données de Caddy (certificats, autorité) dans le volume chiffré.
+export XDG_DATA_HOME=$ECOS_APPS/caddy
+export XDG_CONFIG_HOME=$ECOS_APPS/caddy
+EOF
+  cat > /etc/caddy/Caddyfile <<'EOF'
+# Généré par ecos-app. Un fichier par service : /etc/caddy/sites/*.caddy
+{
+	skip_install_trust
+	servers {
+		protocols h1 h2
+	}
+}
+import /etc/caddy/sites/*.caddy
+EOF
+  data_service_add caddy
+}
+
+caddy_check() {
+  tmp="$(mktemp -d)"
+  if ! XDG_DATA_HOME="$tmp" XDG_CONFIG_HOME="$tmp" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
+    rm -rf "$tmp"
+    XDG_DATA_HOME=/tmp caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile || true
+    die "configuration Caddy invalide."
+  fi
+  rm -rf "$tmp"
+}
+
+# site <nom> <hôte vpn:port|""> <hôte public> <port local>
+write_site() {
+  if [ "$ECOS_ACCESS" = public ]; then
+    printf '%s {\n\treverse_proxy 127.0.0.1:%s\n}\n' "$3" "$4" > "$CADDY_SITES/$1.caddy"
+  else
+    printf 'https://%s {\n\ttls internal\n\treverse_proxy 127.0.0.1:%s\n}\n' "$2" "$4" > "$CADDY_SITES/$1.caddy"
+  fi
+}
+
+# ------------------------------------------------------------ Vaultwarden ----
+install_pass() {
+  apk add -q vaultwarden vaultwarden-web-vault argon2
+  dir="$ECOS_APPS/vaultwarden"
+  mkdir -p "$dir"
+  chown vaultwarden:vaultwarden "$dir"
+  chmod 750 "$dir"
+
+  tokfile="$ECOS_SECRETS/vaultwarden-admin-token"
+  [ -s "$tokfile" ] || { rand 40 > "$tokfile"; chmod 600 "$tokfile"; }
+  hash="$(tr -d '\n' < "$tokfile" | argon2 "$(rand 24)" -id -t 2 -k 19456 -p 1 -e)"
+
+  umask 077
+  cat > /etc/conf.d/vaultwarden <<EOF
+# Généré par ecos-app (contient le hash du jeton admin : ne pas partager).
+command_user="vaultwarden:vaultwarden"
+logdir="/var/log/vaultwarden"
+output_log="\$logdir/access.log"
+error_log="\$logdir/error.log"
+export DATA_FOLDER=$dir
+export WEB_VAULT_ENABLED=true
+export WEB_VAULT_FOLDER=/usr/share/webapps/vaultwarden-web
+export ROCKET_ADDRESS=127.0.0.1
+export ROCKET_PORT=8222
+export DOMAIN=$(pass_url)
+export SIGNUPS_ALLOWED=false
+export INVITATIONS_ALLOWED=true
+export SHOW_PASSWORD_HINT=false
+export PASSWORD_HINTS_ALLOWED=false
+export IP_HEADER=X-Forwarded-For
+export LOG_LEVEL=warn
+# Économie : 2 connexions SQLite au lieu de 10, 2 fils d'exécution, pas de
+# téléchargement d'icônes de sites (aussi meilleur pour la vie privée).
+export DATABASE_MAX_CONNS=2
+export ROCKET_WORKERS=2
+export DISABLE_ICON_DOWNLOAD=true
+export TRASH_AUTO_DELETE_DAYS=30
+export ADMIN_SESSION_LIFETIME=10
+export ADMIN_TOKEN='$hash'
+EOF
+  umask 022
+  data_service_add vaultwarden
+
+  ensure_caddy
+  write_site pass "$ECOS_VPN_IP:8443" "pass.$ECOS_DOMAIN" 8222
+  caddy_check
+  rc-service vaultwarden restart >/dev/null 2>&1 || rc-service vaultwarden start >/dev/null
+  caddy_reload
+
+  echo
+  echo "Mots de passe (Vaultwarden) installé."
+  echo "  Adresse         : $(pass_url)"
+  echo "  Administration  : $(pass_url)/admin  (jeton : ecos app info)"
+  echo "  Apps Bitwarden  : Windows, Android, iOS > Connexion > Auto-hébergé > adresse ci-dessus"
+  echo "  Comptes         : ecos user add <nom> (invitation ; le mot de passe maître reste connu de l'utilisateur seul)"
+}
+
+remove_pass() {
+  rc-service vaultwarden stop >/dev/null 2>&1 || true
+  data_service_del vaultwarden
+  rm -f "$CADDY_SITES/pass.caddy"
+  svc_running caddy && caddy_reload
+  if [ "${1:-}" = "--purge" ]; then rm -rf "$ECOS_APPS/vaultwarden" "$ECOS_SECRETS/vaultwarden-admin-token"; fi
+  echo "Mots de passe retiré$( [ "${1:-}" = "--purge" ] && echo " (données effacées)")."
+}
+
+# ---------------------------------------------------------------- Seafile ----
+drive_secrets() {
+  s="$ECOS_SECRETS"
+  if [ ! -s "$s/seafile.env" ]; then
+    umask 077
+    dbroot="$(rand 32)"; dbpw="$(rand 32)"; jwt="$(rand 48)"; redispw="$(rand 32)"; adminpw="$(rand 20)"
+    host="$(drive_host)"
+    cat > "$s/seafile.env" <<EOF
+SEAFILE_MYSQL_DB_HOST=127.0.0.1
+SEAFILE_MYSQL_DB_PORT=3306
+SEAFILE_MYSQL_DB_USER=seafile
+SEAFILE_MYSQL_DB_PASSWORD=$dbpw
+INIT_SEAFILE_MYSQL_ROOT_PASSWORD=$dbroot
+SEAFILE_MYSQL_DB_CCNET_DB_NAME=ccnet_db
+SEAFILE_MYSQL_DB_SEAFILE_DB_NAME=seafile_db
+SEAFILE_MYSQL_DB_SEAHUB_DB_NAME=seahub_db
+TIME_ZONE=$ECOS_TZ
+INIT_SEAFILE_ADMIN_EMAIL=admin@ecos.local
+INIT_SEAFILE_ADMIN_PASSWORD=$adminpw
+SEAFILE_SERVER_HOSTNAME=$host
+SEAFILE_SERVER_PROTOCOL=https
+SITE_ROOT=/
+NON_ROOT=false
+JWT_PRIVATE_KEY=$jwt
+SEAFILE_LOG_TO_STDOUT=false
+ENABLE_GO_FILESERVER=true
+ENABLE_SEADOC=false
+SEADOC_SERVER_URL=https://$host/sdoc-server
+CACHE_PROVIDER=redis
+REDIS_HOST=127.0.0.1
+REDIS_PORT=6379
+REDIS_PASSWORD=$redispw
+ENABLE_NOTIFICATION_SERVER=false
+INNER_NOTIFICATION_SERVER_URL=http://127.0.0.1:8083
+NOTIFICATION_SERVER_URL=https://$host/notification
+ENABLE_SEAFILE_AI=false
+ENABLE_FACE_RECOGNITION=false
+SEAFILE_AI_SERVER_URL=http://127.0.0.1:8888
+SEAFILE_AI_SECRET_KEY=$jwt
+MD_FILE_COUNT_LIMIT=100000
+EOF
+    printf 'MYSQL_ROOT_PASSWORD=%s\nMYSQL_LOG_CONSOLE=true\nMARIADB_AUTO_UPGRADE=1\n' "$dbroot" > "$s/seafile-db.env"
+    printf 'REDIS_PASSWORD=%s\n' "$redispw" > "$s/seafile-redis.env"
+    umask 022
+  fi
+}
+
+create_drive_pod() {
+  dir="$ECOS_APPS/seafile"
+  mkdir -p "$dir/db" "$dir/data"
+  podman pod rm -f "$POD" >/dev/null 2>&1 || true
+  podman pod create --name "$POD" --label ecos-app=drive -p 127.0.0.1:8000:80 >/dev/null
+  # MariaDB bridée pour un petit serveur (cache 32 Mo au lieu de 128 Mo).
+  podman create --pod "$POD" --name ecos-drive-db --restart on-failure --memory 256m \
+    --env-file "$ECOS_SECRETS/seafile-db.env" -v "$dir/db:/var/lib/mysql" "$MARIADB_IMAGE" \
+    --innodb-buffer-pool-size=32M --innodb-log-buffer-size=4M --performance-schema=OFF \
+    --skip-name-resolve --max-connections=40 --key-buffer-size=4M --thread-cache-size=4 >/dev/null
+  # Redis : cache en mémoire uniquement, plafonné à 32 Mo.
+  podman create --pod "$POD" --name ecos-drive-redis --restart on-failure --memory 64m \
+    --env-file "$ECOS_SECRETS/seafile-redis.env" "$REDIS_IMAGE" sh -c \
+    'exec redis-server --requirepass "$REDIS_PASSWORD" --bind 127.0.0.1 --save "" --appendonly no --maxmemory 32mb --maxmemory-policy allkeys-lru' >/dev/null
+  podman create --pod "$POD" --name ecos-drive-app --restart on-failure --memory 1g \
+    --env-file "$ECOS_SECRETS/seafile.env" -v "$dir/data:/shared" "$SEAFILE_IMAGE" >/dev/null
+}
+
+wait_drive() {
+  printf "Attente de Seafile (premier démarrage : plusieurs minutes)"
+  i=0
+  while :; do
+    code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/ 2>/dev/null || true)"
+    case "$code" in 200|301|302) echo " OK"; return 0 ;; esac
+    i=$((i + 1))
+    [ "$i" -ge 120 ] && { echo; return 1; }
+    printf "."; sleep 5
+  done
+}
+
+# Réglages ECOS de Seafile, appliqués après la première initialisation :
+#  - Seahub lance 5 processus Python (~60-80 Mo chacun) : 2 suffisent ici ;
+#  - sécurité : double authentification, changement du mot de passe provisoire,
+#    bibliothèques chiffrées v4 (argon2id), mots de passe de bibliothèque de 10+ caractères.
+tune_drive() {
+  conf="$ECOS_APPS/seafile/data/seafile/conf"
+  g="$conf/gunicorn.conf.py"; s="$conf/seahub_settings.py"
+  [ -f "$g" ] && [ -f "$s" ] || return 0
+  changed=0
+  if ! grep -q '^workers = 2$' "$g"; then sed -i 's/^workers = .*/workers = 2/' "$g"; changed=1; fi
+  if ! grep -q '^# BEGIN ECOS' "$s"; then
+    cat >> "$s" <<'EOF'
+# BEGIN ECOS (ajouté par ecos-app)
+ENABLE_TWO_FACTOR_AUTH = True
+LOGIN_ATTEMPT_LIMIT = 5
+FORCE_PASSWORD_CHANGE = True
+REPO_PASSWORD_MIN_LENGTH = 10
+ENCRYPTED_LIBRARY_VERSION = 4
+ENCRYPTED_LIBRARY_PWD_HASH_ALGO = "argon2id"
+ENCRYPTED_LIBRARY_PWD_HASH_PARAMS = "2,102400,8"
+SESSION_COOKIE_AGE = 60 * 60 * 24 * 7
+THUMBNAIL_IMAGE_SIZE_LIMIT = 15
+# END ECOS
+EOF
+    changed=1
+  fi
+  [ "$changed" = 1 ] || return 0
+  podman restart ecos-drive-app >/dev/null && wait_drive >/dev/null || true
+  echo "Seafile : 2 processus web au lieu de 5, double authentification, chiffrement v4 (argon2id)."
+}
+
+install_drive() {
+  need_cmd podman
+  command -v curl >/dev/null 2>&1 || apk add -q curl
+  drive_secrets
+  echo "Téléchargement des images (Seafile ~1 Go, une seule fois)..."
+  for img in "$MARIADB_IMAGE" "$REDIS_IMAGE" "$SEAFILE_IMAGE"; do podman pull -q "$img" >/dev/null; done
+  create_drive_pod
+  data_service_add ecos-drive
+  rc-service ecos-drive start >/dev/null || die "le drive n'a pas démarré (podman logs ecos-drive-app)."
+  wait_drive || die "Seafile ne répond pas (podman logs ecos-drive-app)."
+  tune_drive
+
+  ensure_caddy
+  write_site drive "$ECOS_VPN_IP" "drive.$ECOS_DOMAIN" 8000
+  caddy_check
+  caddy_reload
+
+  echo
+  echo "Drive (Seafile) installé."
+  echo "  Adresse      : $(drive_url)"
+  echo "  Admin        : admin@ecos.local (mot de passe : ecos app info)"
+  echo "  Apps Seafile : Windows (.exe), Android, iOS > serveur = adresse ci-dessus"
+  echo "  Chiffrement  : bibliothèque \"chiffrée\" créée depuis l'appli PC = chiffrement sur l'appareil."
+  echo "                 Sur téléphone et sur le site, le mot de passe est envoyé au serveur, qui déchiffre."
+  echo "  Sécurité     : activer la double authentification dans Paramètres > Double authentification."
+}
+
+remove_drive() {
+  rc-service ecos-drive stop >/dev/null 2>&1 || true
+  podman pod rm -f "$POD" >/dev/null 2>&1 || true
+  data_service_del ecos-drive
+  rm -f "$CADDY_SITES/drive.caddy"
+  svc_running caddy && caddy_reload
+  if [ "${1:-}" = "--purge" ]; then
+    rm -rf "$ECOS_APPS/seafile" "$ECOS_SECRETS"/seafile*.env
+  fi
+  echo "Drive retiré$( [ "${1:-}" = "--purge" ] && echo " (données effacées)")."
+}
+
+update_drive() {
+  podman pod exists "$POD" || die "drive non installé."
+  for img in "$MARIADB_IMAGE" "$REDIS_IMAGE" "$SEAFILE_IMAGE"; do podman pull -q "$img" >/dev/null; done
+  rc-service ecos-drive stop >/dev/null 2>&1 || true
+  create_drive_pod
+  rc-service ecos-drive start >/dev/null
+  wait_drive && tune_drive
+  podman image prune -f >/dev/null 2>&1 || true
+  echo "Drive mis à jour."
+}
+
+# ------------------------------------------------------------------ Divers ----
+do_status() {
+  if data_unlocked; then echo "Volume de données : déverrouillé"; else echo "Volume de données : VERROUILLÉ (ecos data unlock)"; fi
+  for s in caddy vaultwarden ecos-drive; do
+    grep -qsx "$s" "$ECOS_DATA_SERVICES" || continue
+    if svc_running "$s"; then st="actif"; else st="arrêté"; fi
+    printf '  %-12s %s\n' "$s" "$st"
+  done
+  [ -f "$CADDY_SITES/pass.caddy" ] && echo "  pass  : $(pass_url)"
+  [ -f "$CADDY_SITES/drive.caddy" ] && echo "  drive : $(drive_url)"
+  if command -v podman >/dev/null 2>&1 && podman pod exists "$POD" 2>/dev/null; then
+    echo "Mémoire du drive :"
+    podman stats --no-stream --format '  {{.Name}}  {{.MemUsage}}  CPU {{.CPUPerc}}' 2>/dev/null | grep ecos-drive || true
+  fi
+  # RssAnon : mémoire propre au processus (le code du programme, partagé, n'est pas compté).
+  for p in vaultwarden caddy; do
+    pid="$(pidof "$p" 2>/dev/null | cut -d' ' -f1)"
+    [ -n "$pid" ] && printf '  %-12s %s Mo\n' "$p" "$(awk '/RssAnon/ {print int($2 / 1024)}' "/proc/$pid/status")"
+  done
+  return 0
+}
+
+do_info() {
+  need_data
+  if [ -s "$ECOS_SECRETS/vaultwarden-admin-token" ]; then
+    echo "Mots de passe : $(pass_url)/admin"
+    echo "  jeton admin : $(cat "$ECOS_SECRETS/vaultwarden-admin-token")"
+  fi
+  if [ -s "$ECOS_SECRETS/seafile.env" ]; then
+    echo "Drive : $(drive_url)"
+    echo "  admin : $(sed -n 's/^INIT_SEAFILE_ADMIN_EMAIL=//p' "$ECOS_SECRETS/seafile.env")"
+    echo "  mot de passe initial : $(sed -n 's/^INIT_SEAFILE_ADMIN_PASSWORD=//p' "$ECOS_SECRETS/seafile.env")"
+  fi
+}
+
+do_ca() {
+  need_data
+  crt="$ECOS_APPS/caddy/caddy/pki/authorities/local/root.crt"
+  [ -f "$crt" ] || die "certificat pas encore créé (installer un service puis réessayer)."
+  u="$(invoking_user)"; h="$(user_home "$u")"
+  if [ -n "$h" ] && [ -d "$h" ] && [ "$u" != root ]; then
+    cp "$crt" "$h/ecos-ca.crt"; chown "$u" "$h/ecos-ca.crt"
+    echo "Certificat copié : $h/ecos-ca.crt (récupérable avec FileZilla)."
+  else
+    echo "Certificat : $crt"
+  fi
+  cat <<'EOF'
+À installer une fois sur chaque appareil (sinon les apps refusent la connexion) :
+  Windows : double-clic > Installer le certificat > Ordinateur local >
+            Autorités de certification racines de confiance
+  Android : Paramètres > Sécurité > Chiffrement et identifiants > Installer un certificat > Certificat CA
+  iOS     : ouvrir le fichier > Réglages > Profil téléchargé > Installer, puis
+            Réglages > Général > Informations > Réglages des certificats > activer ECOS
+EOF
+}
+
+[ $# -ge 1 ] || { usage; exit 0; }
+case "$1" in -h|--help|help) usage; exit 0 ;; esac
+need_root
+cmd="$1"; shift
+case "$cmd" in
+  install)
+    check_access_conf; need_data
+    case "${1:-}" in pass) install_pass ;; drive) install_drive ;; *) die "service : pass ou drive." ;; esac ;;
+  remove)
+    case "${1:-}" in pass) remove_pass "${2:-}" ;; drive) remove_drive "${2:-}" ;; *) die "service : pass ou drive." ;; esac ;;
+  update)
+    need_data
+    case "${1:-}" in drive) update_drive ;; *) die "seul 'drive' se met à jour ainsi (pass : apk upgrade)." ;; esac ;;
+  status) do_status ;;
+  info)   do_info ;;
+  ca)     do_ca ;;
+  *)      usage; exit 1 ;;
+esac

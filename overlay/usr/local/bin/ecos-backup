@@ -1,0 +1,145 @@
+#!/bin/sh
+# ecos-backup : sauvegardes chiffrées (restic) du volume de données d'ECOS.
+# Les bases (Seafile/MariaDB, Vaultwarden/SQLite) sont exportées proprement avant
+# chaque sauvegarde. Destination : disque externe, dossier, ou serveur SFTP.
+set -eu
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/common.sh
+
+BCONF=/etc/ecos/backup.conf
+PWFILE="$ECOS_SECRETS/restic-password"
+DUMPS="$ECOS_DATA/backup-dumps"
+LOG=/var/log/ecos-backup.log
+STAMP=/var/lib/ecos/last-backup
+
+usage() {
+  cat <<'EOF'
+Usage : ecos-backup <commande>
+
+  init <destination>       prépare les sauvegardes :
+                           /media/usb/ecos     (disque externe monté, dossier)
+                           sftp:user@hote:/chemin  (autre serveur, clé SSH requise)
+  run                      sauvegarde maintenant
+  list                     liste les sauvegardes
+  restore <id|latest> <dossier>   restaure dans un dossier (sans écraser l'existant)
+  check                    vérifie l'intégrité des sauvegardes
+  auto on|off              sauvegarde automatique chaque nuit
+  status                   état et dernière sauvegarde
+
+Conservation : 7 sauvegardes quotidiennes, 4 hebdomadaires, 6 mensuelles.
+EOF
+}
+
+load() {
+  [ -f "$BCONF" ] || die "sauvegardes non configurées : ecos backup init <destination>."
+  # shellcheck source=/dev/null
+  . "$BCONF"
+  need_data
+  [ -s "$PWFILE" ] || die "mot de passe des sauvegardes introuvable ($PWFILE)."
+  export RESTIC_REPOSITORY="$BACKUP_REPO" RESTIC_PASSWORD_FILE="$PWFILE" RESTIC_CACHE_DIR=/var/cache/restic
+}
+
+do_init() {
+  repo="${1:-}"
+  [ -n "$repo" ] || die "destination manquante (ex. /media/usb/ecos)."
+  [ -f "$BCONF" ] && die "déjà configuré ($BCONF)."
+  need_data
+  apk add -q restic sqlite
+  case "$repo" in
+    /*) mkdir -p "$repo" ;;
+    sftp:*) ;;
+    *) die "destination : chemin absolu ou sftp:user@hote:/chemin." ;;
+  esac
+  [ -s "$PWFILE" ] || { umask 077; rand 40 > "$PWFILE"; umask 022; }
+  printf 'BACKUP_REPO=%s\nKEEP_DAILY=7\nKEEP_WEEKLY=4\nKEEP_MONTHLY=6\n' "$repo" > "$BCONF"
+  load
+  restic init >/dev/null
+  echo "Sauvegardes prêtes vers : $repo"
+  echo
+  echo "MOT DE PASSE DES SAUVEGARDES (à noter hors du serveur, sinon elles sont inutilisables"
+  echo "si le serveur est perdu) :"
+  echo "  $(cat "$PWFILE")"
+  echo
+  echo "Activer chaque nuit : ecos backup auto on"
+}
+
+log() { echo "$*" | tee -a "$LOG"; }
+
+dump_databases() {
+  mkdir -p "$DUMPS"; chmod 700 "$DUMPS"
+  if command -v podman >/dev/null 2>&1 && podman container exists ecos-drive-db 2>/dev/null &&
+     [ "$(podman inspect -f '{{.State.Running}}' ecos-drive-db 2>/dev/null)" = true ]; then
+    podman exec ecos-drive-db sh -c 'exec mariadb-dump -uroot -p"$MYSQL_ROOT_PASSWORD" --all-databases --single-transaction --quick' \
+      > "$DUMPS/seafile-db.sql" || die "export de la base Seafile impossible."
+    gzip -f "$DUMPS/seafile-db.sql"
+    log "  base Seafile exportée"
+  fi
+  vw="$ECOS_APPS/vaultwarden/db.sqlite3"
+  if [ -f "$vw" ]; then
+    command -v sqlite3 >/dev/null 2>&1 || apk add -q sqlite
+    rm -f "$DUMPS/vaultwarden.sqlite3"
+    sqlite3 "$vw" ".backup '$DUMPS/vaultwarden.sqlite3'" || die "export de la base Vaultwarden impossible."
+    log "  base Vaultwarden exportée"
+  fi
+}
+
+do_run() {
+  load
+  log "=== $(date '+%Y-%m-%d %H:%M') sauvegarde vers $BACKUP_REPO"
+  dump_databases
+  out="$(mktemp)"
+  # Les fichiers bruts de MariaDB sont exclus : l'export ci-dessus est cohérent.
+  if nice -n 19 restic backup --tag ecos --exclude "$ECOS_APPS/seafile/db" \
+       "$ECOS_DATA" /etc/ecos /etc/wireguard /etc/caddy /etc/conf.d/vaultwarden >"$out" 2>&1; then
+    tail -n 4 "$out" | tee -a "$LOG"
+  else
+    tee -a "$LOG" < "$out"; rm -f "$out"
+    die "échec de la sauvegarde (journal : $LOG)."
+  fi
+  rm -f "$out"
+  restic forget --tag ecos --prune --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" \
+    --keep-monthly "$KEEP_MONTHLY" >>"$LOG" 2>&1 || warn "nettoyage des anciennes sauvegardes impossible."
+  date +%s > "$STAMP"
+  log "Sauvegarde terminée."
+}
+
+do_status() {
+  if [ ! -f "$BCONF" ]; then echo "Sauvegardes : non configurées (ecos backup init <destination>)."; return; fi
+  # shellcheck source=/dev/null
+  . "$BCONF"
+  echo "Destination : $BACKUP_REPO"
+  if [ -f /etc/periodic/daily/ecos-backup ]; then echo "Automatique : chaque nuit"; else echo "Automatique : non (ecos backup auto on)"; fi
+  if [ -f "$STAMP" ]; then
+    age=$(( ($(date +%s) - $(cat "$STAMP")) / 3600 ))
+    echo "Dernière sauvegarde : il y a $age h"
+  else
+    echo "Dernière sauvegarde : jamais"
+  fi
+}
+
+[ $# -ge 1 ] || { usage; exit 0; }
+case "$1" in -h|--help|help) usage; exit 0 ;; esac
+need_root
+cmd="$1"; shift
+case "$cmd" in
+  init)    do_init "${1:-}" ;;
+  run)     do_run ;;
+  list)    load; restic snapshots --tag ecos ;;
+  check)   load; restic check ;;
+  restore) [ $# -ge 2 ] || die "usage : ecos backup restore <id|latest> <dossier>"
+           [ -e "$2" ] && [ -n "$(ls -A "$2" 2>/dev/null)" ] && die "$2 n'est pas vide."
+           load; restic restore "$1" --target "$2"
+           echo "Restauré dans $2 (bases : $2$DUMPS)." ;;
+  auto)    case "${1:-}" in
+             on)  cat > /etc/periodic/daily/ecos-backup <<'EOF'
+#!/bin/sh
+# Sauvegarde nocturne d'ECOS (seulement si le volume de données est déverrouillé).
+grep -qs " /srv/ecos " /proc/mounts && /usr/local/bin/ecos-backup run >/dev/null 2>&1
+EOF
+                  chmod 755 /etc/periodic/daily/ecos-backup; echo "Sauvegarde automatique : chaque nuit." ;;
+             off) rm -f /etc/periodic/daily/ecos-backup; echo "Sauvegarde automatique désactivée." ;;
+             *)   die "auto on|off" ;;
+           esac ;;
+  status)  do_status ;;
+  *)       usage; exit 1 ;;
+esac

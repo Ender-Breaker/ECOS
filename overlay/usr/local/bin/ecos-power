@@ -1,0 +1,349 @@
+#!/bin/sh
+# ecos-power : économie d'énergie et mesure de la consommation d'ECOS.
+# Configuration : /etc/ecos/power.conf
+set -eu
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/common.sh
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/energy.sh
+
+CONF="$POWER_CONF"
+# shellcheck source=/dev/null
+[ -f "$CONF" ] && . "$CONF"
+: "${CHARGE_START:=40}" "${CHARGE_STOP:=60}" "${CPU_PROFILE:=eco}" "${BACKLIGHT_OFF:=1}"
+: "${ZRAM_PERCENT:=50}" "${CONSOLE_BLANK:=60}" "${DISABLE_BLUETOOTH:=1}"
+
+usage() {
+  cat <<'EOF'
+Usage : ecos-power <commande>
+
+Consommation
+  watch [secondes]         puissance en direct (Ctrl+C : bilan de la session)
+  measure <durée>          mesure sur une durée (30s, 10m, 2h) : moyenne, Wh, coût
+  report [jour|semaine|mois]  historique enregistré (kWh et coût)
+  calibrate [watts]        calcule la consommation de base hors processeur :
+                           - portable débranché : mesure automatique sur la batterie
+                           - sinon : indiquer les watts lus sur un wattmètre (prise)
+
+Réglages
+  profile eco|equilibre|perf   profil processeur (eco par défaut)
+  install                  installe tlp, powertop, zram-init puis applique tout
+  apply                    réapplique /etc/ecos/power.conf
+  status                   état des réglages et puissance actuelle
+EOF
+}
+
+set_conf() { # clé valeur
+  if grep -q "^$1=" "$CONF"; then sed -i "s|^$1=.*|$1=$2|" "$CONF"; else echo "$1=$2" >> "$CONF"; fi
+}
+
+# Durée lisible -> secondes (30s, 10m, 2h, 90).
+dur_to_s() {
+  case "$1" in
+    *s) n="${1%s}"; m=1 ;; *m) n="${1%m}"; m=60 ;; *h) n="${1%h}"; m=3600 ;; *) n="$1"; m=1 ;;
+  esac
+  case "$n" in ''|*[!0-9]*) return 1 ;; esac
+  echo $((n * m))
+}
+
+# ------------------------------------------------------------- Réglages ----
+profile_values() { # -> EPP BOOST PLATFORM
+  case "$CPU_PROFILE" in
+    perf)      EPP=balance_performance; BOOST=1; PLATFORM=performance ;;
+    equilibre) EPP=balance_power;       BOOST=0; PLATFORM=balanced ;;
+    *)         EPP=power;               BOOST=0; PLATFORM=low-power ;;
+  esac
+  # "powersave" n'est économe qu'avec les pilotes *pstate (EPP) ; avec acpi-cpufreq
+  # il bloquerait le processeur à sa fréquence minimale : schedutil est préférable.
+  drv="$(cat "$ESYS/devices/system/cpu/cpu0/cpufreq/scaling_driver" 2>/dev/null || echo)"
+  case "$drv" in
+    *pstate*) GOV=powersave ;;
+    *) if [ "$CPU_PROFILE" = perf ]; then GOV=performance; else GOV=schedutil; fi ;;
+  esac
+}
+
+do_install() {
+  need_root
+  echo "Installation : tlp, powertop, zram-init"
+  apk add -q tlp tlp-openrc powertop zram-init
+  do_apply
+}
+
+do_apply() {
+  need_root
+  command -v tlp >/dev/null 2>&1 || die "TLP absent : lancer 'ecos power install'."
+  profile_values
+  disable_dev=""
+  [ "$DISABLE_BLUETOOTH" = 1 ] && disable_dev="bluetooth"
+
+  # 1. TLP (fichier généré ; la configuration reste dans power.conf).
+  mkdir -p /etc/tlp.d
+  cat > /etc/tlp.d/10-ecos.conf <<EOF
+# Généré par ecos-power ($CPU_PROFILE) : modifier /etc/ecos/power.conf puis ecos power apply.
+TLP_ENABLE=1
+TLP_DEFAULT_MODE=AC
+CPU_SCALING_GOVERNOR_ON_AC=$GOV
+CPU_SCALING_GOVERNOR_ON_BAT=$GOV
+CPU_ENERGY_PERF_POLICY_ON_AC=$EPP
+CPU_ENERGY_PERF_POLICY_ON_BAT=power
+CPU_BOOST_ON_AC=$BOOST
+CPU_BOOST_ON_BAT=0
+PLATFORM_PROFILE_ON_AC=$PLATFORM
+PLATFORM_PROFILE_ON_BAT=low-power
+NMI_WATCHDOG=0
+PCIE_ASPM_ON_AC=powersave
+PCIE_ASPM_ON_BAT=powersupersave
+RUNTIME_PM_ON_AC=auto
+RUNTIME_PM_ON_BAT=auto
+AHCI_RUNTIME_PM_ON_AC=auto
+AHCI_RUNTIME_PM_ON_BAT=auto
+SATA_LINKPWR_ON_AC=med_power_with_dipm
+SATA_LINKPWR_ON_BAT=min_power
+MAX_LOST_WORK_SECS_ON_AC=15
+MAX_LOST_WORK_SECS_ON_BAT=60
+USB_AUTOSUSPEND=1
+WIFI_PWR_ON_AC=on
+WIFI_PWR_ON_BAT=on
+SOUND_POWER_SAVE_ON_AC=1
+SOUND_POWER_SAVE_ON_BAT=1
+START_CHARGE_THRESH_BAT0=$CHARGE_START
+STOP_CHARGE_THRESH_BAT0=$CHARGE_STOP
+START_CHARGE_THRESH_BAT1=$CHARGE_START
+STOP_CHARGE_THRESH_BAT1=$CHARGE_STOP
+DEVICES_TO_DISABLE_ON_STARTUP="$disable_dev"
+EOF
+  svc_enable tlp
+  if ! rc-service tlp restart >/dev/null 2>&1; then
+    tlp start >/dev/null 2>&1 || warn "TLP n'a pas pu démarrer (normal en machine virtuelle)."
+  fi
+
+  # 2. zram : swap compressé (zstd) en RAM, prioritaire sur le swap disque.
+  if [ -f /etc/init.d/zram-init ]; then
+    mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+    cat > /etc/conf.d/zram-init <<EOF
+load_on_start=yes
+unload_on_stop=yes
+num_devices=1
+type0=swap
+size0=$((mem_kb * ZRAM_PERCENT / 100 / 1024))
+algo0=zstd
+EOF
+    mkdir -p /etc/sysctl.d
+    printf 'vm.page-cluster=0\nvm.swappiness=100\n' > /etc/sysctl.d/10-ecos-zram.conf
+    sysctl -q -p /etc/sysctl.d/10-ecos-zram.conf >/dev/null 2>&1 || true
+    svc_enable zram-init
+    rc-service zram-init restart >/dev/null 2>&1 || warn "zram n'a pas pu démarrer."
+  fi
+
+  # 3. Écran : veille de la console (ESC[9;n] / ESC[14;n]) et rétroéclairage éteint.
+  blank_min=$(( (CONSOLE_BLANK + 59) / 60 ))
+  mkdir -p /etc/local.d
+  cat > /etc/local.d/10-ecos-power.start <<EOF
+#!/bin/sh
+{ printf '\033[9;${blank_min}]\033[14;${blank_min}]' > /dev/tty1; } 2>/dev/null || true
+if [ "$BACKLIGHT_OFF" = 1 ]; then
+  for b in /sys/class/backlight/*/brightness; do { echo 0 > "\$b"; } 2>/dev/null || true; done
+fi
+EOF
+  chmod 755 /etc/local.d/10-ecos-power.start
+  svc_enable local
+  /etc/local.d/10-ecos-power.start
+
+  # 4. Historique de consommation.
+  svc_enable ecos-energy
+  svc_running ecos-energy || rc-service ecos-energy start >/dev/null 2>&1 || true
+
+  echo "Réglages énergie appliqués (profil $CPU_PROFILE). Vérifier : ecos power status"
+}
+
+do_profile() {
+  need_root
+  case "${1:-}" in eco|equilibre|perf) ;; *) die "profil : eco, equilibre ou perf." ;; esac
+  set_conf CPU_PROFILE "$1"
+  CPU_PROFILE="$1"
+  do_apply
+}
+
+# ------------------------------------------------------------- Mesures ----
+# Bilan d'une période : énergie (mJ), durée (cs), min/max (mW), CPU moyen.
+print_summary() { # titre e_mj d_cs min max cpu_mj load_sum n src
+  awk -v title="$1" -v e="$2" -v d="$3" -v mn="$4" -v mx="$5" -v c="$6" -v ls="$7" -v n="$8" \
+      -v src="$9" -v p="$PRICE" '
+  function fr(x, k,   s) { s = sprintf("%." k "f", x); sub(/\./, ",", s); return s }
+  BEGIN {
+    s = d / 100; if (s <= 0) s = 1
+    wh = e / 3600000; avg = e / s / 1000
+    printf "%s\n", title
+    printf "  Source            : %s\n", src
+    printf "  Puissance moyenne : %s W   (min %s W, max %s W)\n", fr(avg, 1), fr(mn / 1000, 1), fr(mx / 1000, 1)
+    printf "  Processeur        : %s W en moyenne, charge %d %%\n", fr(c / s / 1000, 1), (n ? ls / n : 0)
+    printf "  Énergie consommée : %s Wh en %s\n", fr(wh, 2), (s >= 3600 ? fr(s / 3600, 1) " h" : (s >= 60 ? fr(s / 60, 1) " min" : int(s) " s"))
+    kday = avg * 24 / 1000
+    printf "  Projection        : %s kWh/jour, %s kWh/mois, %s kWh/an\n", fr(kday, 2), fr(kday * 30, 1), fr(kday * 365, 0)
+    printf "  Coût estimé       : %s €/jour, %s €/mois, %s €/an (à %s €/kWh)\n", fr(kday * p, 2), fr(kday * 30 * p, 2), fr(kday * 365 * p, 2), fr(p, 4)
+  }'
+}
+
+# Boucle de mesure partagée par watch et measure.
+measure_loop() { # durée_s (0 = infini) intervalle_s affichage(0/1)
+  dur="$1"; iv="$2"; live="$3"
+  energy_init
+  E_MJ=0; C_MJ=0; T_CS=0; MIN=""; MAX=0; LS=0; N=0; LSRC=base
+  if [ "$live" = 1 ]; then
+    echo "Heure     Total       Processeur  Charge  Fréq.     Temp.   Source"
+  fi
+  while [ "$dur" -eq 0 ] || [ "$T_CS" -lt $((dur * 100)) ]; do
+    sleep "$iv"
+    sample; compute_power; next_sample
+    T_CS=$((T_CS + D_CS))
+    E_MJ=$((E_MJ + TOT_MW * D_CS / 100)); C_MJ=$((C_MJ + CPU_MW * D_CS / 100))
+    { [ -z "$MIN" ] || [ "$TOT_MW" -lt "$MIN" ]; } && MIN="$TOT_MW"
+    [ "$TOT_MW" -gt "$MAX" ] && MAX="$TOT_MW"
+    LS=$((LS + LOAD)); N=$((N + 1)); LSRC="$SRC"
+    if [ "$live" = 1 ]; then
+      f="$(freq_mhz)"; t="$(temp_c)"
+      cpu="n/d"; [ "$HAS_RAPL" = 1 ] && cpu="$(fmt_w "$CPU_MW") W"
+      case "$SRC" in
+        batterie) lab="batterie (réel)" ;;
+        processeur+base) if [ "$BASE_MW" -gt 0 ]; then lab="proc. + base"; else lab="proc. seul"; fi ;;
+        *) lab="estimation" ;;
+      esac
+      printf '%s  %7s W   %-10s  %3s %%   %-8s  %-6s  %s\n' "$(date +%H:%M:%S)" "$(fmt_w "$TOT_MW")" \
+        "$cpu" "$LOAD" "${f:+$f MHz}" "${t:+$t °C}" "$lab"
+    else
+      printf '\r  %d / %d s  -  %s W   ' $((T_CS / 100)) "$dur" "$(fmt_w "$TOT_MW")"
+    fi
+  done
+}
+
+do_watch() {
+  iv="${1:-2}"
+  case "$iv" in ''|*[!0-9]*) die "intervalle en secondes." ;; esac
+  trap 'echo; print_summary "Bilan de la session" "$E_MJ" "$T_CS" "${MIN:-0}" "$MAX" "$C_MJ" "$LS" "$N" "$(source_label "$LSRC")"; exit 0' INT TERM
+  measure_loop 0 "$iv" 1
+}
+
+do_measure() {
+  s="$(dur_to_s "${1:-}")" || die "durée invalide (ex. 30s, 10m, 2h)."
+  [ "$s" -ge 2 ] || die "durée minimale : 2 s."
+  iv=5; [ "$s" -le 30 ] && iv=1
+  echo "Mesure pendant $s s (un relevé toutes les $iv s)..."
+  measure_loop "$s" "$iv" 0
+  echo
+  print_summary "Résultat" "$E_MJ" "$T_CS" "${MIN:-0}" "$MAX" "$C_MJ" "$LS" "$N" "$(source_label "$LSRC")"
+}
+
+# ----------------------------------------------------------- Historique ----
+do_report() {
+  load_power_conf
+  period="${1:-jour}"
+  dir="${ECOS_ENERGY_DIR:-/var/lib/ecos/energy}"
+  case "$period" in
+    jour)    from="$(date +%Y-%m-%d)"; group=13 ;;   # par heure
+    semaine) from="$(date -d "@$(( $(date +%s) - 6 * 86400 ))" +%Y-%m-%d 2>/dev/null || date +%Y-%m-01)"; group=10 ;;
+    mois)    from="$(date +%Y-%m-01)"; group=10 ;;   # par jour
+    *) die "période : jour, semaine ou mois." ;;
+  esac
+  # Heure en cours (pas encore écrite sur le disque).
+  cur=""
+  if [ -r /run/ecos-energy.now ]; then
+    read -r d h s _ t _ _ < /run/ecos-energy.now || true
+    cur="$d $h,$((s / 100)),0,$(awk -v t="$t" 'BEGIN {printf "%.4f", t / 3600000}'),en_cours,0,0"
+  fi
+  { cat "$dir"/*.csv 2>/dev/null | grep -v '^heure'; [ -n "$cur" ] && echo "$cur"; } |
+  awk -F, -v from="$from" -v g="$group" -v p="$PRICE" -v per="$period" '
+    function fr(x, k,   s) { s = sprintf("%." k "f", x); sub(/\./, ",", s); return s }
+    substr($1, 1, 10) >= from {
+      k = substr($1, 1, g); wh[k] += $4; sec[k] += $2; tot += $4; secs += $2
+      if (!(k in seen)) { seen[k] = 1; order[n++] = k }
+    }
+    END {
+      if (!n) { print "Aucune donnée pour cette période (le service ecos-energy enregistre une ligne par heure)."; exit }
+      printf "Consommation (%s)\n", per
+      for (i = 0; i < n; i++) {
+        k = order[i]; lab = (g == 13 ? substr(k, 12, 2) "h" : k)
+        printf "  %-11s %8s Wh   moyenne %s W\n", lab, fr(wh[k], (wh[k] < 10 ? 2 : 1)), fr(sec[k] ? wh[k] * 3600 / sec[k] : 0, 1)
+      }
+      printf "  Total : %s kWh, soit %s € (à %s €/kWh)\n", fr(tot / 1000, 3), fr(tot / 1000 * p, 2), fr(p, 4)
+      if (secs > 0) printf "  Moyenne : %s W -> %s kWh/an, %s €/an\n", fr(tot * 3600 / secs, 1), fr(tot * 3600 / secs * 8.76, 0), fr(tot * 3600 / secs * 8.76 * p, 2)
+    }'
+}
+
+# ----------------------------------------------------------- Calibration ----
+do_calibrate() {
+  need_root
+  energy_init
+  if [ -n "${1:-}" ]; then
+    wall_mw="$(awk -v w="$1" 'BEGIN {if (w + 0 <= 0) exit 1; printf "%d", w * 1000}')" || die "watts invalides : $1"
+    [ "$HAS_RAPL" = 1 ] || { set_conf POWER_BASE_W "$1"; echo "Pas de capteur processeur : base = $1 W (valeur du wattmètre)."; return; }
+    echo "Laisse le serveur au repos 30 s (lecture du wattmètre : $1 W)..."
+    s1=0; i=0
+    while [ "$i" -lt 30 ]; do sleep 1; sample; compute_power; next_sample; s1=$((s1 + CPU_MW)); i=$((i + 1)); done
+    cpu=$((s1 / 30)); base=$((wall_mw - cpu))
+  else
+    on_battery || die "branché sur secteur : débranche le portable ou indique les watts d'un wattmètre (ecos power calibrate 12.5)."
+    [ "$HAS_RAPL" = 1 ] || die "pas de capteur processeur (RAPL) : utiliser un wattmètre."
+    echo "Mesure sur batterie pendant 60 s, laisse le serveur au repos..."
+    sb=0; sc=0; i=0
+    while [ "$i" -lt 60 ]; do sleep 1; sample; compute_power; next_sample; sb=$((sb + $(bat_power_mw))); sc=$((sc + CPU_MW)); i=$((i + 1)); done
+    cpu=$((sc / 60)); base=$((sb / 60 - cpu))
+    echo "Batterie : $(fmt_w $((sb / 60))) W, processeur : $(fmt_w "$cpu") W"
+  fi
+  [ "$base" -gt 0 ] || die "mesure incohérente (base négative) : réessayer au repos."
+  w="$(awk -v m="$base" 'BEGIN {printf "%.1f", m / 1000}')"
+  set_conf POWER_BASE_W "$w"
+  echo "Consommation de base enregistrée : $w W (POWER_BASE_W dans $CONF)."
+  svc_running ecos-energy && rc-service ecos-energy restart >/dev/null 2>&1 || true
+}
+
+# ---------------------------------------------------------------- Status ----
+read_or() { if [ -r "$1" ]; then cat "$1"; else echo "n/d"; fi; }
+
+do_status() {
+  profile_values
+  c="$ESYS/devices/system/cpu"
+  echo "== Processeur (profil $CPU_PROFILE)"
+  echo "pilote : $(read_or "$c/cpu0/cpufreq/scaling_driver")   gouverneur : $(read_or "$c/cpu0/cpufreq/scaling_governor")"
+  echo "préférence énergie : $(read_or "$c/cpu0/cpufreq/energy_performance_preference")   profil plateforme : $(read_or "$ESYS/firmware/acpi/platform_profile")"
+  if [ -r "$c/cpufreq/boost" ]; then echo "turbo : $(cat "$c/cpufreq/boost") (1 = activé)"
+  elif [ -r "$c/intel_pstate/no_turbo" ]; then echo "turbo coupé (no_turbo) : $(cat "$c/intel_pstate/no_turbo") (1 = coupé)"; fi
+
+  echo "== Batterie"
+  found=0
+  for b in "$ESYS"/class/power_supply/BAT*; do
+    [ -d "$b" ] || continue; found=1
+    health=""
+    if [ -r "$b/energy_full" ] && [ -r "$b/energy_full_design" ]; then
+      health=", santé $(( 100 * $(cat "$b/energy_full") / $(cat "$b/energy_full_design") )) %"
+    fi
+    echo "$(basename "$b") : $(read_or "$b/capacity") % - $(read_or "$b/status")$health"
+    if [ -r "$b/charge_control_end_threshold" ]; then echo "  seuil de charge : $(cat "$b/charge_control_end_threshold") %"
+    else echo "  seuil de charge : non géré par ce matériel"; fi
+  done
+  [ "$found" = 1 ] || echo "aucune batterie détectée"
+
+  echo "== Mémoire et zram"
+  free -m | awk 'NR == 2 {print "RAM : " $3 " Mo utilisés / " $2 " Mo"}'
+  awk 'NR > 1 {printf "swap %s : %d Mo utilisés / %d Mo (priorité %s)\n", $1, $4 / 1024, $3 / 1024, $5}' /proc/swaps
+  echo "écran console : extinction après $(read_or /sys/module/kernel/parameters/consoleblank) s"
+
+  echo "== Consommation"
+  measure_loop 3 1 0 >/dev/null
+  echo "puissance actuelle : $(fmt_w "$TOT_MW") W - $(source_label "$SRC")"
+  if svc_running ecos-energy; then echo "historique : actif (ecos power report)"; else echo "historique : arrêté"; fi
+}
+
+[ $# -ge 1 ] || { usage; exit 0; }
+cmd="$1"; shift
+case "$cmd" in
+  -h|--help|help) usage ;;
+  install)   do_install ;;
+  apply)     do_apply ;;
+  profile)   do_profile "${1:-}" ;;
+  watch)     need_root; do_watch "${1:-2}" ;;
+  measure)   need_root; do_measure "${1:-}" ;;
+  report)    do_report "${1:-jour}" ;;
+  calibrate) do_calibrate "${1:-}" ;;
+  status)    need_root; do_status ;;
+  *)         usage; exit 1 ;;
+esac

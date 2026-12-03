@@ -1,0 +1,104 @@
+#!/bin/sh
+# ecos-update : mises à jour d'ECOS.
+#   ecos update            système (apk) + applis (Seafile) + images des serveurs
+#   ecos update --check    liste seulement ce qui peut être mis à jour
+#   ecos upgrade [fichier] nouvelle version d'ECOS depuis une ISO/clé USB ECOS
+set -eu
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/common.sh
+
+do_update() {
+  apk update -q
+  if [ "${1:-}" = "--check" ]; then
+    echo "Paquets à mettre à jour :"
+    apk version -l '<' | tail -n +2 || true
+    return
+  fi
+  echo "==> Système"
+  apk upgrade
+  if [ ! -d "/lib/modules/$(uname -r)" ]; then
+    touch /run/ecos-reboot-needed
+    echo "Nouveau noyau installé : redémarrer quand possible (reboot)."
+  fi
+  if command -v podman >/dev/null 2>&1; then
+    if podman pod exists ecos-drive 2>/dev/null && data_unlocked; then
+      echo "==> Drive (Seafile)"
+      /usr/local/bin/ecos-app update drive
+    fi
+    imgs="$(podman ps -a --filter label=ecos=1 --format '{{.Image}}' | sort -u)"
+    if [ -n "$imgs" ]; then
+      echo "==> Images des serveurs (appliquées au prochain 'ecos rm' + 'ecos new')"
+      for i in $imgs; do podman pull -q "$i" >/dev/null && echo "  $i"; done
+    fi
+    podman image prune -f >/dev/null 2>&1 || true
+  fi
+  echo "Mise à jour terminée."
+}
+
+# Ajoute à un fichier de configuration les clés nouvelles (avec leurs commentaires),
+# sans toucher aux valeurs déjà réglées.
+merge_conf() { # ancien nouveau
+  [ -f "$1" ] || { cp "$2" "$1"; return; }
+  awk -v old="$1" '
+    BEGIN { while ((getline l < old) > 0) if (l ~ /^[A-Z_]+=/) { split(l, a, "="); have[a[1]] = 1 } }
+    /^#/ || /^$/ { buf = buf $0 "\n"; next }
+    /^[A-Z_]+=/ { split($0, a, "="); if (!have[a[1]]) printf "\n%s%s\n", buf, $0; buf = ""; next }
+    { buf = "" }' "$2" >> "$1"
+}
+
+find_apkovl() {
+  for f in /media/*/ecos.apkovl.tar.gz /media/*/*/ecos.apkovl.tar.gz; do
+    [ -f "$f" ] && { echo "$f"; return 0; }
+  done
+  # Lecteur optique ou clé USB (ISO gravée) non montés : on essaie, en lecture seule.
+  modprobe -q isofs 2>/dev/null || true
+  mkdir -p /media/ecos-upgrade
+  for dev in /dev/sr0 /dev/sr1 /dev/sd[a-z] /dev/sd[a-z][0-9]; do
+    [ -b "$dev" ] || continue
+    grep -qs "^$dev " /proc/mounts && continue
+    if mount -o ro "$dev" /media/ecos-upgrade 2>/dev/null ||
+       mount -t iso9660 -o ro "$dev" /media/ecos-upgrade 2>/dev/null; then
+      [ -f /media/ecos-upgrade/ecos.apkovl.tar.gz ] && { echo /media/ecos-upgrade/ecos.apkovl.tar.gz; return 0; }
+      umount /media/ecos-upgrade
+    fi
+  done
+  return 1
+}
+
+do_upgrade() {
+  src="${1:-}"
+  [ -n "$src" ] || src="$(find_apkovl)" || die "ISO/clé ECOS introuvable : insère-la ou indique le fichier ecos.apkovl.tar.gz."
+  [ -f "$src" ] || die "fichier introuvable : $src"
+  tmp="$(mktemp -d)"
+  tar -xzf "$src" -C "$tmp"
+  [ -f "$tmp/etc/ecos/version" ] || { rm -rf "$tmp"; die "ce fichier n'est pas une version d'ECOS."; }
+  old="$(cat /etc/ecos/version 2>/dev/null || echo '?')"; new="$(cat "$tmp/etc/ecos/version")"
+  echo "ECOS $old -> $new"
+  cp "$tmp"/usr/local/bin/* /usr/local/bin/
+  mkdir -p /usr/local/lib/ecos
+  cp "$tmp"/usr/local/lib/ecos/* /usr/local/lib/ecos/
+  cp "$tmp"/etc/init.d/ecos-* /etc/init.d/
+  for d in "$tmp"/etc/periodic/*/; do
+    [ -d "$d" ] || continue
+    mkdir -p "/etc/periodic/$(basename "$d")"
+    cp "$d"ecos-* "/etc/periodic/$(basename "$d")/" 2>/dev/null || true
+  done
+  for c in ecos.conf power.conf; do merge_conf "/etc/ecos/$c" "$tmp/etc/ecos/$c"; done
+  cp "$tmp/etc/ecos/version" /etc/ecos/version
+  cp "$tmp/etc/motd" /etc/motd
+  chmod 755 /usr/local/bin/ecos* /usr/local/lib/ecos/energy-collector /etc/init.d/ecos-*
+  rm -rf "$tmp"
+  grep -qs " /media/ecos-upgrade " /proc/mounts && umount /media/ecos-upgrade
+  echo "Fichiers d'ECOS $new installés (réglages conservés, nouveaux réglages ajoutés)."
+  echo "Pour activer les nouveautés : ecos setup"
+}
+
+case "${1:-}" in
+  -h|--help|help)
+    echo "Usage : ecos update [--check]  |  ecos upgrade [ecos.apkovl.tar.gz]"; exit 0 ;;
+esac
+need_root
+case "${1:-}" in
+  upgrade) shift; do_upgrade "${1:-}" ;;
+  *)       do_update "${1:-}" ;;
+esac

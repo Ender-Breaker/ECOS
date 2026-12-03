@@ -1,0 +1,14 @@
+#!/bin/sh
+# Mises à jour de sécurité hebdomadaires d'ECOS (désactivables : AUTO_UPDATE=0 dans /etc/ecos/ecos.conf).
+# shellcheck source=/dev/null
+[ -f /etc/ecos/ecos.conf ] && . /etc/ecos/ecos.conf
+[ "${AUTO_UPDATE:-1}" = 1 ] || exit 0
+{
+  echo "=== $(date '+%Y-%m-%d %H:%M')"
+  apk update -q && apk upgrade
+  # Un nouveau noyau n'est actif qu'après redémarrage : on le signale.
+  if [ ! -d "/lib/modules/$(uname -r)" ]; then
+    echo "Nouveau noyau installé : redémarrage nécessaire."
+    touch /run/ecos-reboot-needed
+  fi
+} >> /var/log/ecos-update.log 2>&1

@@ -1,0 +1,93 @@
+#!/bin/sh
+# ecos-doctor : bilan de santé du serveur ECOS (espace disque, services, sécurité,
+# matériel, sauvegardes). Ne modifie rien.
+set -u
+# shellcheck source=/dev/null
+. /usr/local/lib/ecos/common.sh
+
+PB=0; AL=0
+ok()   { echo "  [ ok ] $*"; }
+bad()  { echo "  [ !! ] $*"; PB=$((PB + 1)); }
+note() { echo "  [ -- ] $*"; AL=$((AL + 1)); }
+
+use_pct() { df -P "$1" 2>/dev/null | awk 'NR == 2 {sub(/%/, "", $5); print $5}'; }
+
+[ "$(id -u)" -eq 0 ] || die "à lancer en root (doas ecos doctor)."
+
+echo "== Stockage"
+p="$(use_pct /)"
+if [ "${p:-0}" -ge 90 ]; then bad "disque système plein à $p %"; elif [ "${p:-0}" -ge 80 ]; then note "disque système à $p %"; else ok "disque système à $p %"; fi
+if [ -f /etc/ecos/data.conf ]; then
+  if data_unlocked; then
+    p="$(use_pct "$ECOS_DATA")"
+    if [ "${p:-0}" -ge 90 ]; then bad "volume de données plein à $p %"; else ok "volume de données déverrouillé ($p %)"; fi
+  else
+    bad "volume de données VERROUILLÉ : services arrêtés (ecos data unlock)"
+  fi
+else
+  note "pas de volume chiffré (ecos data init)"
+fi
+
+echo "== Services"
+for s in sshd crond; do
+  if svc_running "$s"; then ok "$s"; else bad "$s arrêté"; fi
+done
+if nft list table inet ecos >/dev/null 2>&1; then ok "pare-feu"; else bad "pare-feu non chargé (ecos secure firewall)"; fi
+if [ -f /etc/wireguard/wg0.conf ]; then
+  if ip link show wg0 >/dev/null 2>&1; then ok "VPN"; else bad "VPN arrêté (rc-service wg-quick.wg0 start)"; fi
+fi
+if data_unlocked; then
+  for s in $(data_services); do
+    if svc_running "$s"; then ok "$s"; else bad "$s arrêté (rc-service $s start)"; fi
+  done
+fi
+if svc_running ecos-energy; then ok "relevé de consommation"; else note "relevé de consommation arrêté (ecos power apply)"; fi
+if command -v podman >/dev/null 2>&1; then
+  n="$(podman ps -a --filter label=ecos=1 --filter status=exited -q | wc -l)"
+  [ "$n" -gt 0 ] && note "$n serveur(s) arrêté(s) (ecos list)"
+fi
+
+echo "== Sécurité"
+f=/var/log/messages
+if [ -r "$f" ]; then
+  n="$(grep -c -E 'sshd.*(Failed password|Invalid user)' "$f" 2>/dev/null || true)"
+  if [ "${n:-0}" -gt 20 ]; then
+    note "$n échecs de connexion SSH dans le journal (principales IP :" \
+      "$(grep -E 'sshd.*(Failed password|Invalid user)' "$f" | grep -o -E 'from [0-9a-f.:]+' | sort | uniq -c | sort -rn | head -n 3 | awk '{printf "%s ", $3}'))"
+  else
+    ok "${n:-0} échec(s) de connexion SSH"
+  fi
+fi
+if [ -f /run/ecos-reboot-needed ]; then note "redémarrage nécessaire (nouveau noyau)"; else ok "noyau à jour en mémoire"; fi
+up="$(apk version -l '<' 2>/dev/null | grep -c '<' || true)"
+if [ "${up:-0}" -gt 0 ]; then note "$up paquet(s) à mettre à jour (ecos update)"; else ok "paquets à jour (selon le dernier index)"; fi
+if [ -f /etc/ecos/ssh-keys-only ]; then ok "SSH admin par clé uniquement"; else note "SSH admin par mot de passe autorisé (plus sûr : ecos secure ssh-keys-only)"; fi
+
+echo "== Matériel"
+t=""; for z in /sys/class/thermal/thermal_zone*/temp; do [ -r "$z" ] && v=$(( $(cat "$z") / 1000 )) && { [ -z "$t" ] || [ "$v" -gt "$t" ]; } && t="$v"; done
+if [ -n "$t" ]; then
+  if [ "$t" -ge 85 ]; then bad "température $t °C"; elif [ "$t" -ge 70 ]; then note "température $t °C"; else ok "température $t °C"; fi
+fi
+for b in /sys/class/power_supply/BAT*; do
+  [ -r "$b/energy_full_design" ] || continue
+  h=$(( 100 * $(cat "$b/energy_full") / $(cat "$b/energy_full_design") ))
+  if [ "$h" -lt 60 ]; then note "batterie usée ($h % de sa capacité d'origine)"; else ok "batterie à $h % de sa capacité d'origine"; fi
+done
+avail="$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)"
+if [ "$avail" -lt 150 ]; then bad "mémoire presque pleine ($avail Mo disponibles)"; else ok "$avail Mo de mémoire disponibles"; fi
+
+echo "== Sauvegardes"
+if [ -f /etc/ecos/backup.conf ]; then
+  if [ -f /var/lib/ecos/last-backup ]; then
+    age=$(( ($(date +%s) - $(cat /var/lib/ecos/last-backup)) / 3600 ))
+    if [ "$age" -gt 48 ]; then bad "dernière sauvegarde il y a $age h"; else ok "dernière sauvegarde il y a $age h"; fi
+  else
+    bad "aucune sauvegarde effectuée (ecos backup run)"
+  fi
+else
+  note "sauvegardes non configurées (ecos backup init <destination>)"
+fi
+
+echo
+if [ "$PB" -eq 0 ]; then echo "Bilan : aucun problème ($AL remarque(s))."; else echo "Bilan : $PB problème(s), $AL remarque(s)."; fi
+[ "$PB" -eq 0 ]
